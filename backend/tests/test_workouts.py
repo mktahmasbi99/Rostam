@@ -143,27 +143,24 @@ def test_workout_order_membership_archive_and_confirmed_deletion(database, clock
         assert connection.execute("PRAGMA foreign_key_check").fetchone() is None
 
 
-def test_workout_sets_do_not_resolve_rotations_or_satisfy_standalone_completion(database, clock):
+def test_workout_sets_update_rotation_last_done_history(database, clock):
     pushups = exercise(database)
     rotation = database.create_rotation("Daily")
     database.set_rotation_members(rotation["id"], [pushups["id"]])
-    database.activate_rotation(rotation["id"], pushups["id"])
+    database.activate_rotation(rotation["id"])
     workout = workout_with_exercise(database, "2026-10-31T09:00", "2026-10-31T10:00")
     log(database, workout, "2026-10-31T09:15")
-    assert database.rotations()[0]["resolvedToday"] is None
-    assert database.rotations()[0]["members"][0]["lastDoneDate"] is None
+    assert database.rotations()[0]["members"][0]["lastDoneDate"] == "2026-10-31"
     assert database.rotation_recommendations(7) == []
-    # Activation also must not resolve the due exercise using workout history.
-    database.activate_rotation(rotation["id"], pushups["id"])
-    assert database.rotations()[0]["resolvedToday"] is None
+    database.activate_rotation(rotation["id"])
     standalone = database.add_set(
         pushups["id"],
         "2026-10-31",
         SetWrite(time="11:00", repetitions=5, resistanceKind="bodyweight"),
     )
-    assert database.rotations()[0]["resolvedToday"] == "completed"
+    assert database.rotations()[0]["members"][0]["lastDoneDate"] == "2026-10-31"
     database.delete_set(standalone["id"])
-    assert database.rotations()[0]["resolvedToday"] is None
+    assert database.rotations()[0]["members"][0]["lastDoneDate"] == "2026-10-31"
 
 
 def test_workout_calendar_mixed_sources_and_timezone(database, clock):

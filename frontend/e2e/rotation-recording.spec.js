@@ -47,7 +47,7 @@ for (const choice of ["Just record it", "Add to rotation"]) {
     const newcomer = await (await request.post(`${liveApi}/api/exercises`, { data: { baseName: "Checkbox regression", measurementType: "repetitions", equipment: null, allowBodyweight: true } })).json();
     const rotation = await (await request.post(`${liveApi}/api/rotations`, { data: { name: "Regression rotation" } })).json();
     await request.put(`${liveApi}/api/rotations/${rotation.id}/members`, { data: { exerciseIds: [member.id] } });
-    await request.post(`${liveApi}/api/rotations/${rotation.id}/activate`, { data: { firstExerciseId: member.id } });
+    await request.post(`${liveApi}/api/rotations/${rotation.id}/activate`, { data: {} });
     const { today } = await (await request.get(`${liveApi}/api/config`)).json();
     const missingChoice = await request.post(`${liveApi}/api/days/${today}/exercises/${newcomer.id}/sets`, { data: { repetitions: 8, resistanceKind: "bodyweight" } });
     expect(missingChoice.ok()).toBe(false);
@@ -59,6 +59,7 @@ for (const choice of ["Just record it", "Add to rotation"]) {
     await page.goto("/");
     await page.getByRole("button", { name: "Add to day", exact: true }).click();
     await page.getByRole("menuitem", { name: /Add exercise/ }).click();
+    await expect(page.getByText("Up next", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Go to exercise library", exact: true }).click();
     await page.getByPlaceholder("Search exercises", { exact: true }).fill("Checkbox regression");
     await page.getByRole("button", { name: /Checkbox regression/ }).click();

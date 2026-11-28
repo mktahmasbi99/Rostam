@@ -73,15 +73,13 @@ export interface RotationMember {
   position?: number;
   lastDoneDate: string | null;
   daysSinceLastDone: number | null;
+  paused?: boolean;
 }
 export interface RotationRecommendation { exercise: Exercise; date: string; }
 export interface Rotation {
   id: number;
   name: string;
   active: boolean;
-  dueExerciseId: number | null;
-  duePosition?: number | null;
-  resolvedToday: "completed" | "skipped" | null;
   archivedAt?: string | null;
   members: RotationMember[];
 }

@@ -178,8 +178,7 @@ class RotationMembers(BaseModel):
 
 
 class RotationActivation(BaseModel):
-    firstExerciseId: int | None = None
-    firstPosition: int | None = Field(default=None, ge=0)
+    model_config = ConfigDict(extra="forbid")
 
 
 class ActivityCreate(BaseModel):

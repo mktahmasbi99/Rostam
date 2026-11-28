@@ -1,5 +1,5 @@
 import { OfflineBrowsingContext } from "./dialogContext";
-import { Archive, Check, ChevronDown, ChevronUp, MoreVertical, Pencil, Plus, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
+import { Archive, Check, ChevronDown, MoreVertical, Pencil, Plus, RotateCcw, Search, Sparkles, Trash2 } from "lucide-react";
 import { useContext, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type { Exercise, Rotation } from "../lib/types";
@@ -28,8 +28,6 @@ export function RotationsPage() {
   const [lookbacks, setLookbacks] = useState<Record<number, string>>({});
   const [historyMessages, setHistoryMessages] = useState<Record<number, string>>({});
   const [loadingRecommendations, setLoadingRecommendations] = useState<Record<number, boolean>>({});
-  const [chooseDifferentFirst, setChooseDifferentFirst] = useState(false);
-  const [firstIds, setFirstIds] = useState<Record<number, string>>({});
   const [creatingExerciseFor, setCreatingExerciseFor] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -85,6 +83,9 @@ export function RotationsPage() {
       return { count, total: ids.filter((item) => item === id).length };
     });
   }
+  const uniqueMembers = (members: Rotation["members"]) => [...new Map(
+    members.map((member) => [member.exercise.id, member]),
+  ).values()].map((member, position) => ({ ...member, position }));
   async function setMembers(rotation: Rotation, ids: number[]) {
     setDraftMemberIds(ids);
   }
@@ -101,7 +102,7 @@ export function RotationsPage() {
         }));
         return;
       }
-      setDraftMemberIds(items.map((item) => item.exercise.id));
+      setDraftMemberIds([...new Set(items.map((item) => item.exercise.id))]);
       setHistoryMessages((current) => ({ ...current, [rotation.id]: "" }));
     } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not load exercise history."); }
     finally { setLoadingRecommendations((current) => ({ ...current, [rotation.id]: false })); }
@@ -127,17 +128,15 @@ export function RotationsPage() {
     setDetailId(rotation.id);
     setEditing(edit);
     setEditingName(rotation.name);
-    setDraftMemberIds(rotation.members.map((member) => member.exercise.id));
+    setDraftMemberIds(uniqueMembers(rotation.members).map((member) => member.exercise.id));
     setMemberQuery("");
-    setChooseDifferentFirst(false);
   }
   function closeDetails() {
     const rotationToClose = [...rotations, ...archived].find((rotation) => rotation.id === detailId);
     if (editing && rotationToClose) {
       setEditing(false);
       setEditingName(rotationToClose.name);
-      setDraftMemberIds(rotationToClose.members.map((member) => member.exercise.id));
-      setChooseDifferentFirst(false);
+      setDraftMemberIds(uniqueMembers(rotationToClose.members).map((member) => member.exercise.id));
     } else {
       setDetailId(null);
       setEditing(false);
@@ -147,7 +146,8 @@ export function RotationsPage() {
     setRotationActionSuccess(null);
   }
   function rotationCard(rotation: Rotation, isArchived = false) {
-    const memberIds = rotation.members.map((member) => member.exercise.id);
+    const members = uniqueMembers(rotation.members);
+    const memberIds = members.map((member) => member.exercise.id);
     const labels = occurrenceLabels(memberIds);
     return <section className="management-section rotation-card rotation-summary-card" key={rotation.id}>
       <button className="rotation-card-open" aria-label={`Open ${rotation.name}`} onClick={() => openDetails(rotation)} />
@@ -159,14 +159,13 @@ export function RotationsPage() {
         </div>
       </div>
       <div className="rotation-preview-button">
-        {rotation.members.length ? <div className={`rotation-preview ${rotation.members.length > 3 ? "has-more" : ""}`}>
-          <div className="rotation-preview-list">{rotation.members.map((member, index) => {
+        {members.length ? <div className={`rotation-preview ${members.length > 3 ? "has-more" : ""}`}>
+          <div className="rotation-preview-list">{members.map((member, index) => {
             const occurrence = labels[index].total > 1 ? ` · ${labels[index].count}` : "";
             const muscles = exerciseMuscleLabel(member.exercise);
             return <div className="rotation-preview-row" key={member.position ?? index}>
               <ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} />
               <span className="rotation-preview-copy"><strong>{member.exercise.name}{occurrence}</strong>{muscles && <small>{muscles}</small>}</span>
-              {rotation.active && rotation.duePosition === index && <small>{rotation.resolvedToday === "completed" ? "Added today" : rotation.resolvedToday === "skipped" ? "Skipped today" : "Due today"}</small>}
             </div>;
           })}</div>
         </div> : <span className="rotation-empty-summary">No exercises yet</span>}
@@ -176,22 +175,21 @@ export function RotationsPage() {
 
   const selectedRotation = [...rotations, ...archived].find((rotation) => rotation.id === detailId) ?? null;
   const selectedIsArchived = selectedRotation ? archived.some((rotation) => rotation.id === selectedRotation.id) : false;
-  const serverMemberIds = selectedRotation?.members.map((member) => member.exercise.id) ?? [];
+  const serverMemberIds = selectedRotation ? uniqueMembers(selectedRotation.members).map((member) => member.exercise.id) : [];
   const memberIds = editing ? draftMemberIds : serverMemberIds;
   const displayMembers = editing && selectedRotation
     ? memberIds.map((id, index) => ({ exercise: exercises.find((exercise) => exercise.id === id) ?? selectedRotation.members.find((member) => member.exercise.id === id)?.exercise, position: index })).filter((member): member is { exercise: Exercise; position: number } => Boolean(member.exercise))
-    : selectedRotation?.members.map((member, index) => ({ ...member, position: member.position ?? index })) ?? [];
+    : selectedRotation ? uniqueMembers(selectedRotation.members).map((member, index) => ({ ...member, position: member.position ?? index })) : [];
   const normalizedMemberQuery = memberQuery.trim().toLocaleLowerCase();
   const visibleMembers = displayMembers.filter(({ exercise }) =>
     `${exercise.name} ${exerciseMuscleLabel(exercise)}`.toLocaleLowerCase().includes(normalizedMemberQuery),
   );
   const labels = occurrenceLabels(memberIds);
   const memberCountLabel = `${memberIds.length} ${memberIds.length === 1 ? "exercise" : "exercises"}`;
-  const selectedFirst = selectedRotation ? firstIds[selectedRotation.id] ?? "" : "";
 
   return <main className="page rotations-page">
     <header className="section-title card-heading">
-      <div><h1>Rotations</h1><p>Arrange exercises in the order you want to revisit them.</p></div>
+      <div><h1>Rotations</h1><p>Keep a set of exercises to revisit, ranked by when you last did them.</p></div>
     </header>
     <div className="page-create-action"><button className="rotation-create-icon" disabled={browsingOffline} aria-label="Create rotation" title="Create rotation" onClick={() => { setCreating(true); setName(""); }}><Plus /></button></div>
     <ReadState loading={loading} error={error} hasData={loaded} onRetry={() => setLoadRetry((value) => value + 1)} loadingText="Loading rotations…" />
@@ -239,10 +237,8 @@ export function RotationsPage() {
           const muscles = exerciseMuscleLabel(member.exercise);
           return <article className="management-row" key={member.position ?? index}>
             <ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} />
-            <div><strong>{label}</strong>{muscles && <small>{muscles}</small>}{selectedRotation.active && selectedRotation.duePosition === index && <small>{selectedRotation.resolvedToday === "completed" ? "Added today" : selectedRotation.resolvedToday === "skipped" ? "Skipped today" : "Due today"}</small>}</div>
+            <div><strong>{label}</strong>{muscles && <small>{muscles}</small>}</div>
             {editing && !selectedIsArchived && <div className="row-actions">
-              <button className="icon-button" aria-label={`Move ${label} up`} disabled={index === 0} onClick={() => { const next = [...memberIds]; [next[index], next[index - 1]] = [next[index - 1], next[index]]; void setMembers(selectedRotation, next); }}><ChevronUp /></button>
-              <button className="icon-button" aria-label={`Move ${label} down`} disabled={index === memberIds.length - 1} onClick={() => { const next = [...memberIds]; [next[index], next[index + 1]] = [next[index + 1], next[index]]; void setMembers(selectedRotation, next); }}><ChevronDown /></button>
               <button className="icon-button" aria-label={`Remove ${label}`} onClick={() => void setMembers(selectedRotation, memberIds.filter((_, memberIndex) => memberIndex !== index))}><Trash2 /></button>
             </div>}
           </article>;
@@ -250,11 +246,9 @@ export function RotationsPage() {
       </div> : <p className="empty-copy">No exercises match your search.</p> : !editing && <p className="empty-copy">No exercises in this rotation yet.</p>}
 
       {!editing && !selectedIsArchived && !browsingOffline && <div className="rotation-activate">
-        {memberIds.length > 0 && !selectedRotation.active && <label className="rotation-first-toggle"><input type="checkbox" role="switch" checked={chooseDifferentFirst} onChange={(event) => setChooseDifferentFirst(event.target.checked)} /><span>Choose a different starting exercise</span></label>}
-        {chooseDifferentFirst && !selectedRotation.active && <label>Due first <select value={selectedFirst} onChange={(event) => setFirstIds((current) => ({ ...current, [selectedRotation.id]: event.target.value }))}><option value="">Choose exercise</option>{displayMembers.map((member, index) => <option key={index} value={index}>{member.exercise.name}{labels[index].total > 1 ? ` · ${labels[index].count}` : ""}</option>)}</select></label>}
-        {!selectedRotation.active && <button className="primary" disabled={!memberIds.length || (chooseDifferentFirst && selectedFirst === "")} onClick={() => void (async () => {
+        {!selectedRotation.active && <button className="primary" disabled={!memberIds.length} onClick={() => void (async () => {
           try {
-            await api.activateRotation(selectedRotation.id, chooseDifferentFirst ? Number(selectedFirst) : 0);
+            await api.activateRotation(selectedRotation.id);
             await load();
             setRotationActionSuccess("activated");
             await new Promise((resolve) => window.setTimeout(resolve, 1000));
@@ -281,8 +275,8 @@ export function RotationsPage() {
         <label className="search-box rotation-picker-search"><Search /><span className="sr-only">Search exercises</span><input type="search" placeholder="Search exercises" value={exerciseQuery} onChange={(event) => setExerciseQuery(event.target.value)} autoFocus /></label>
         <div className="exercise-results">{exercises.filter((exercise) => `${exercise.name} ${exerciseMuscleLabel(exercise)}`.toLocaleLowerCase().includes(exerciseQuery.trim().toLocaleLowerCase())).map((exercise) => {
           const muscles = exerciseMuscleLabel(exercise);
-          return <button key={exercise.id} className="exercise-result" aria-label={`Add ${exercise.name} to ${selectedRotation.name}`} onClick={() => {
-            setDraftMemberIds((current) => [...current, exercise.id]);
+          return <button key={exercise.id} className="exercise-result" aria-label={`Add ${exercise.name} to ${selectedRotation.name}`} disabled={memberIds.includes(exercise.id)} onClick={() => {
+            setDraftMemberIds((current) => current.includes(exercise.id) ? current : [...current, exercise.id]);
             setChoosingExerciseFor(null);
             setExerciseQuery("");
           }}><ExerciseImage imageKey={exercise.imageKey} name={exercise.name} /><span><strong>{exercise.name}</strong>{muscles && <small>{muscles}</small>}</span></button>;
@@ -294,7 +288,7 @@ export function RotationsPage() {
       const rotation = selectedRotation?.id === creatingExerciseFor ? selectedRotation : null;
       setCreatingExerciseFor(null);
       setExercises((current) => [...current.filter((item) => item.id !== exercise.id), exercise]);
-      if (rotation) setDraftMemberIds((current) => [...current, exercise.id]);
+      if (rotation) setDraftMemberIds((current) => current.includes(exercise.id) ? current : [...current, exercise.id]);
       else void load();
     }} /></Modal>}
   </main>;

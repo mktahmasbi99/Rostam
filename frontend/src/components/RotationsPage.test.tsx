@@ -25,8 +25,7 @@ const bicepCurl: Exercise = {
 };
 
 const rotation = (members: Rotation["members"]): Rotation => ({
-  id: 1, name: "Morning", active: false, dueExerciseId: null, duePosition: null,
-  resolvedToday: null, members,
+  id: 1, name: "Morning", active: false, members,
 });
 
 beforeEach(() => {
@@ -71,17 +70,11 @@ describe("RotationsPage", () => {
     await user.click(await screen.findByRole("button", { name: "Open Morning" }));
     const rotationDialog = await screen.findByRole("dialog", { name: "Morning" });
     expect(rotationDialog).toBeInTheDocument();
-    expect(within(rotationDialog).getByText("2 exercises")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Remove Squats · 1" })).not.toBeInTheDocument();
+    expect(within(rotationDialog).getByText("1 exercise")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove Squats" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Edit Morning" }));
-    expect(await screen.findByRole("button", { name: "Remove Squats · 1" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Activate" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Done" }));
-    await user.click(screen.getByRole("button", { name: "View Morning" }));
-    expect(screen.getByRole("switch", { name: "Choose a different starting exercise" })).not.toBeChecked();
-    expect(screen.queryByLabelText("Due first")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("switch", { name: "Choose a different starting exercise" }));
-    expect(screen.getByLabelText("Due first")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Remove Squats" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Move Squats up" })).not.toBeInTheDocument();
   });
 
   it("opens read-only rotation details when the compact pencil is tapped", async () => {
@@ -115,8 +108,8 @@ describe("RotationsPage", () => {
     expect(screen.getByRole("button", { name: "Add Squats to Morning" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create New Exercise" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Add Squats to Morning" }));
-    expect(await screen.findByRole("button", { name: "Remove Squats · 2" })).toBeInTheDocument();
-    expect(within(rotationDialog).getByText("2 exercises")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Remove Squats" })).toBeInTheDocument();
+    expect(within(rotationDialog).getByText("1 exercise")).toBeInTheDocument();
   });
 
   it("filters rotation members without changing their original positions", async () => {
@@ -162,7 +155,7 @@ describe("RotationsPage", () => {
 
   it("shows a gradual preview fade only when a rotation has more than three members", async () => {
     const long = rotation(Array.from({ length: 5 }, (_, position) => ({
-      exercise: squat, position, lastDoneDate: null, daysSinceLastDone: null,
+      exercise: { ...squat, id: 3 + position, name: `Squats ${position}` }, position, lastDoneDate: null, daysSinceLastDone: null,
     })));
     vi.mocked(api.rotations).mockImplementation(async (status) => status === "archived" ? [] : [long]);
     render(<RotationsPage />);
@@ -183,13 +176,13 @@ describe("RotationsPage", () => {
     await user.type(range, "30");
     await user.click(screen.getByRole("button", { name: "Use range" }));
     expect(api.setRotationMembers).not.toHaveBeenCalled();
-    expect(screen.getByText("Squats · 1")).toBeInTheDocument();
+    expect(screen.getByText("Squats")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Done" }));
-    await waitFor(() => expect(api.setRotationMembers).toHaveBeenCalledWith(1, [3, 3]));
+    await waitFor(() => expect(api.setRotationMembers).toHaveBeenCalledWith(1, [3]));
     expect(api.rotationRecommendations).toHaveBeenCalledWith(30);
   });
 
-  it("starts at the first list position by default and offers a starting-position override", async () => {
+  it("activates a rotation without choosing a starting exercise", async () => {
     const withMembers = rotation([
       { exercise: squat, position: 0, lastDoneDate: null, daysSinceLastDone: null },
       { exercise: squat, position: 1, lastDoneDate: null, daysSinceLastDone: null },
@@ -201,14 +194,14 @@ describe("RotationsPage", () => {
     render(<RotationsPage />);
     await user.click(await screen.findByRole("button", { name: "View Morning" }));
     await user.click(screen.getByRole("button", { name: "Activate" }));
-    await waitFor(() => expect(api.activateRotation).toHaveBeenCalledWith(1, 0));
+    await waitFor(() => expect(api.activateRotation).toHaveBeenCalledWith(1));
     expect(await screen.findByText("Morning activated")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("button", { name: "Deactivate" })).toBeInTheDocument(), { timeout: 2000 });
     expect(screen.getByRole("dialog", { name: "Morning · Active" })).toBeInTheDocument();
   });
 
   it("offers only Deactivate when a rotation is already active", async () => {
-    const active = { ...rotation([{ exercise: squat, position: 0, lastDoneDate: null, daysSinceLastDone: null }]), active: true, dueExerciseId: 3, duePosition: 0 };
+    const active = { ...rotation([{ exercise: squat, position: 0, lastDoneDate: null, daysSinceLastDone: null }]), active: true };
     vi.mocked(api.rotations).mockImplementation(async (status) => status === "archived" ? [] : [active]);
     const user = userEvent.setup();
     render(<RotationsPage />);
@@ -220,7 +213,7 @@ describe("RotationsPage", () => {
 
   it("shows deactivation confirmation and keeps the rotation detail open", async () => {
     let active = true;
-    const activeRotation = { ...rotation([{ exercise: squat, position: 0, lastDoneDate: null, daysSinceLastDone: null }]), active: true, dueExerciseId: 3, duePosition: 0 };
+    const activeRotation = { ...rotation([{ exercise: squat, position: 0, lastDoneDate: null, daysSinceLastDone: null }]), active: true };
     vi.mocked(api.rotations).mockImplementation(async (status) => status === "archived" ? [] : [{ ...activeRotation, active }]);
     vi.mocked(api.deactivateRotation).mockImplementation(async () => { active = false; return activeRotation; });
     const user = userEvent.setup();
@@ -250,17 +243,15 @@ describe("RotationsPage", () => {
     expect(api.restoreRotation).toHaveBeenCalledWith(1);
   });
 
-  it("shows occurrence numbers on the compact card and full-screen view", async () => {
+  it("renders one member from an older rotation with duplicate slots", async () => {
     vi.mocked(api.rotations).mockImplementation(async (status) => status === "archived" ? [] : [rotation([
       { exercise: squat, position: 0, lastDoneDate: null, daysSinceLastDone: null },
       { exercise: squat, position: 1, lastDoneDate: null, daysSinceLastDone: null },
     ])]);
     const user = userEvent.setup();
     render(<RotationsPage />);
-    expect(await screen.findByText("Squats · 1")).toBeInTheDocument();
-    expect(screen.getByText("Squats · 2")).toBeInTheDocument();
+    expect(await screen.findAllByText("Squats")).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Open Morning" }));
-    expect(screen.getAllByText("Squats · 1")).toHaveLength(2);
-    expect(screen.getAllByText("Squats · 2")).toHaveLength(2);
+    expect(screen.getAllByText("Squats")).toHaveLength(2);
   });
 });

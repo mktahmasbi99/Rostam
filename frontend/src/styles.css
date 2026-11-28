@@ -490,7 +490,7 @@ fieldset.dialog-content-controls { display: contents; min-width: 0; margin: 0; p
 .activity-result-row { border-bottom: 0; }
 .activity-result-row:not(:last-of-type) { border-bottom: 1px solid var(--line); }
 .exercise-result-row .exercise-result { flex: 1; border-radius: 0; }
-.rotation-create, .rotation-add, .rotation-activate, .rotation-heading, .rotation-skip { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rotation-create, .rotation-add, .rotation-activate, .rotation-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .rotation-create-form, .rotation-rename-form { display: grid; gap: 14px; }
 .rotation-create-form label, .rotation-rename-form label { display: grid; gap: 5px; }
 .rotation-rename-form { grid-template-columns: minmax(0, 1fr) auto; align-items: end; margin-bottom: 16px; }
@@ -518,9 +518,7 @@ fieldset.dialog-content-controls { display: contents; min-width: 0; margin: 0; p
 .rotation-detail-header-actions .exercise-actions-menu { position: relative; }
 .rotation-detail-title { margin: 0 0 16px; font-size: 1.45rem; }
 .rotation-activate { flex-direction: column; justify-content: center; margin: 18px 0 8px; }
-.rotation-activate > label:not(.rotation-first-toggle) { width: min(100%, 360px); }
 .rotation-activate > button { align-self: center; }
-.rotation-first-toggle { justify-content: center; }
 .modal-close-framed { border-color: var(--line) !important; }
 .rotation-save-button { width: 44px; min-width: 44px; height: 44px; border: 1px solid color-mix(in srgb, var(--success) 76%, var(--line)); border-radius: 12px; color: var(--save-ink); background: var(--save-surface); display: inline-flex; align-items: center; justify-content: center; }
 .rotation-save-button svg { width: 22px; height: 22px; stroke-width: 3; }
@@ -540,11 +538,6 @@ fieldset.dialog-content-controls { display: contents; min-width: 0; margin: 0; p
 .exercise-readonly dd { margin: 4px 0 0; font-weight: 700; }
 .rotation-detail-list .management-row { min-height: 64px; }
 .rotation-editor-list { margin-top: 12px; }
-.rotation-first-toggle { display: flex !important; align-items: center; gap: 8px; }
-.rotation-first-toggle input { appearance: none; position: relative; flex: 0 0 auto; width: 46px; height: 26px; min-height: 26px; margin: 0; border: 1px solid var(--line); border-radius: 99px; background: var(--surface-2); cursor: pointer; transition: background-color .18s ease, border-color .18s ease; }
-.rotation-first-toggle input::after { position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; content: ""; background: var(--ink); transition: transform .18s ease; }
-.rotation-first-toggle input:checked { border-color: var(--switch-on); background: var(--switch-on); }
-.rotation-first-toggle input:checked::after { transform: translateX(20px); background: var(--switch-thumb); }
 .archived-rotation-results { margin-top: 16px; }
 .archived-rotation-results .rotation-card { margin: 8px 0 0; }
 .archived-rotation-results > div { padding-top: 6px; }
@@ -570,12 +563,6 @@ fieldset.dialog-content-controls { display: contents; min-width: 0; margin: 0; p
 .rotation-result.due { background: var(--accent-soft); border-radius: 12px; padding: 11px; }
 .rotation-result.muted { background: var(--surface); }
 .rotation-result.muted img, .rotation-result.muted strong, .rotation-result.muted small { opacity: .48; }
-.rotation-due-row { display: flex; align-items: center; gap: 8px; padding: 7px; border-radius: 14px; background: var(--accent-soft); }
-.rotation-due-row .rotation-result.due { background: transparent; }
-.rotation-due-row .rotation-result { flex: 1; min-width: 0; }
-.rotation-skip { margin: 0; flex: 0 0 auto; }
-.rotation-skip button { min-height: 40px; padding: 0 12px; white-space: nowrap; }
-.rotation-skip .secondary { border-color: color-mix(in srgb, var(--accent-dark) 45%, transparent); background: transparent; }
 .rotation-activation-success { position: fixed; z-index: 1000; inset: 0; display: grid; place-content: center; justify-items: center; gap: 18px; color: #fff; background: rgba(4, 18, 32, .84); backdrop-filter: blur(12px); animation: activation-fade-in .2s ease-out; }
 .rotation-activation-success strong { font-size: clamp(1.3rem, 5vw, 2rem); }
 .rotation-activation-check { width: 100px; height: 100px; display: grid; place-items: center; border: 3px solid #69d58a; border-radius: 50%; color: #69d58a; background: rgba(54, 123, 75, .2); animation: activation-check-pop .48s cubic-bezier(.2, 1.5, .4, 1) both; }

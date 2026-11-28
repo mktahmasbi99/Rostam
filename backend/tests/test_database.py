@@ -20,6 +20,7 @@ from app.database import (
     RostamDatabase,
     parse_weight_grams,
 )
+from app.schemas import SetWrite, WorkoutWrite
 
 
 def exercise_payload(**overrides):
@@ -1113,118 +1114,112 @@ def test_restore_keeps_current_backup_policy_and_import_creates_safety_copy(data
         assert connection.execute("PRAGMA foreign_key_check").fetchone() is None
 
 
-def test_rotation_activation_cycles_skip_and_break(database, monkeypatch):
-    day = date(2026, 10, 20)
+def test_rotations_rank_never_tried_then_last_done_and_name(database):
+    today = database.today()
+    exercises = {item["name"]: item for item in database.list_exercises("active", "", None)}
+    names = ["Squats", "Push-ups", "Pull-ups", "Band pull-aparts"]
+    rotation = database.create_rotation("Daily")
+    ids = [exercises[name]["id"] for name in names]
+    saved = database.set_rotation_members(rotation["id"], [ids[0], ids[1], ids[2], ids[3], ids[0]])
+    assert [item["exercise"]["id"] for item in saved["members"]] == ids
+    database.add_set(ids[0], (today - timedelta(days=2)).isoformat(), set_payload())
+    database.add_set(ids[1], (today - timedelta(days=2)).isoformat(), set_payload())
+    database.add_set(ids[2], (today - timedelta(days=8)).isoformat(), set_payload())
+
+    ranked = database.rotations(day_value=today.isoformat())[0]["members"]
+    assert [item["exercise"]["name"] for item in ranked] == [
+        "Band pull-aparts",
+        "Pull-ups",
+        "Push-ups",
+        "Squats",
+    ]
+    assert [item["position"] for item in ranked] == [0, 1, 2, 3]
+    assert (
+        database.rotations(day_value=(today - timedelta(days=5)).isoformat())[0]["members"][0][
+            "exercise"
+        ]["name"]
+        == "Band pull-aparts"
+    )
+
+
+def test_fifteen_training_days_return_first_exercise_on_day_sixteen(database, monkeypatch):
+    today = date(2026, 10, 31)
     monkeypatch.setattr(
         database,
         "now_local",
-        lambda: datetime.combine(day, datetime.min.time()).replace(
+        lambda: datetime.combine(today, datetime.min.time()).replace(
             hour=20, tzinfo=database.settings.timezone
         ),
     )
-    exercises = database.list_exercises("active", "", None)
-    a, b, c = [
-        item["id"]
-        for item in exercises
-        if item["equipment"] is None and item["measurementType"] == "repetitions"
-    ]
-    first = database.create_rotation("Morning")
-    second = database.create_rotation("Evening")
-    database.set_rotation_members(first["id"], [a, b, c])
-    database.set_rotation_members(second["id"], [b])
-    assert database.activate_rotation(first["id"], a)["dueExerciseId"] == a
-    assert sum(item["active"] for item in database.rotations()) == 1
-    database.add_set(a, day.isoformat(), set_payload(enrollInRotation=None))
-    database.add_set(a, day.isoformat(), set_payload(time="09:00"))
-    assert database.rotations()[0]["resolvedToday"] == "completed"
-    day += timedelta(days=1)
-    assert database.rotations()[0]["dueExerciseId"] == b
-    day += timedelta(days=1)
-    assert database.rotations()[0]["dueExerciseId"] == b
-    database.skip_rotation_today(first["id"])
-    assert database.rotations()[0]["resolvedToday"] == "skipped"
-    database.skip_rotation_today(first["id"], undo=True)
-    assert database.rotations()[0]["resolvedToday"] is None
-    database.skip_rotation_today(first["id"])
-    day += timedelta(days=1)
-    assert database.rotations()[0]["dueExerciseId"] == c
-    database.activate_rotation(second["id"], b)
-    assert [item["active"] for item in database.rotations()] == [False, True]
-    assert database.activate_rotation(first["id"], a)["dueExerciseId"] == a
-
-
-def test_rotation_enrollment_order_and_time_correction(database, monkeypatch):
-    day = date(2026, 10, 20)
-    monkeypatch.setattr(
-        database,
-        "now_local",
-        lambda: datetime.combine(day, datetime.min.time()).replace(
-            hour=20, tzinfo=database.settings.timezone
-        ),
-    )
-    ids = [
-        item["id"]
-        for item in database.list_exercises("active", "", None)
-        if item["equipment"] is None and item["measurementType"] == "repetitions"
-    ]
-    ids += [
+    exercises = [
         database.create_exercise(
-            exercise_payload(baseName=f"New {index}", measurementType="repetitions")
-        )["id"]
-        for index in range(2)
+            exercise_payload(baseName=f"Cycle {index:02}", measurementType="repetitions")
+        )
+        for index in range(15)
     ]
-    due, early, newcomer_a, newcomer_b = ids[:4]
-    rotation = database.create_rotation("Cycle")
-    rotation_id = rotation["id"]
-    database.set_rotation_members(rotation_id, [due, early])
-    database.activate_rotation(rotation_id, due)
-    database.add_set(early, day.isoformat(), set_payload())
-    assert database.rotations()[0]["dueExerciseId"] == due
-    with pytest.raises(DomainError, match="Choose Add"):
-        database.add_set(newcomer_a, day.isoformat(), set_payload())
-    database.add_set(newcomer_b, day.isoformat(), set_payload(enrollInRotation=False))
-    assert [item["exercise"]["id"] for item in database.rotations()[0]["members"]] == [due, early]
-    first = database.add_set(
-        newcomer_a, day.isoformat(), set_payload(time="12:00", enrollInRotation=True)
+    rotation = database.create_rotation("Fifteen day cycle")
+    ids = [exercise["id"] for exercise in exercises]
+    database.set_rotation_members(rotation["id"], ids)
+    for index, exercise_id in enumerate(ids):
+        day = today - timedelta(days=15 - index)
+        database.add_set(exercise_id, day.isoformat(), set_payload())
+
+    suggestions = database.rotations(day_value=today.isoformat())[0]["members"]
+    assert len(suggestions) == len({item["exercise"]["id"] for item in suggestions}) == 15
+    assert suggestions[0]["exercise"]["id"] == ids[0]
+    assert suggestions[0]["lastDoneDate"] == (today - timedelta(days=15)).isoformat()
+
+
+def test_rotation_ranking_tracks_out_of_order_edits_and_latest_set_deletion(database):
+    exercises = {item["name"]: item for item in database.list_exercises("active", "", None)}
+    first = exercises["Squats"]["id"]
+    second = exercises["Push-ups"]["id"]
+    third = exercises["Pull-ups"]["id"]
+    rotation = database.create_rotation("History")
+    database.set_rotation_members(rotation["id"], [first, second, third])
+    target_day = date(2026, 10, 20)
+    database.add_set(first, "2026-10-01", set_payload())
+    database.add_set(second, "2026-10-05", set_payload())
+    second_latest = database.add_set(second, "2026-10-08", set_payload())
+    database.add_set(third, "2026-10-03", set_payload())
+
+    ranking = database.rotations(day_value=target_day.isoformat())[0]["members"]
+    assert [item["exercise"]["id"] for item in ranking] == [first, third, second]
+    backdated = database.add_set(first, "2026-10-06", set_payload())
+    ranking = database.rotations(day_value=target_day.isoformat())[0]["members"]
+    assert [item["exercise"]["id"] for item in ranking] == [third, first, second]
+    database.update_set(backdated["id"], set_payload(time="09:00"))
+    database.delete_set(second_latest["id"])
+    ranking = database.rotations(day_value=target_day.isoformat())[0]["members"]
+    assert [item["exercise"]["id"] for item in ranking] == [third, second, first]
+    assert database.exercise_history(first, None, 10)["sessions"]
+
+
+def test_rotation_history_includes_workout_sets_and_activation_keeps_members(database):
+    pushups = next(item for item in database.list_exercises("active", "Push-ups", None))
+    squats = next(item for item in database.list_exercises("active", "Squats", None))
+    rotation = database.create_rotation("Daily")
+    database.set_rotation_members(rotation["id"], [pushups["id"], squats["id"]])
+    database.activate_rotation(rotation["id"])
+    workout = database.create_workout(
+        WorkoutWrite(startedAt="2026-10-30T09:00", endedAt="2026-10-30T10:00")
     )
-    # An exercise explicitly recorded without enrolling is not prompted again today.
-    assert newcomer_b not in [item["exercise"]["id"] for item in database.rotations()[0]["members"]]
-    another = ids[4]
-    next_set = database.add_set(
-        another, day.isoformat(), set_payload(time="13:00", enrollInRotation=True)
+    workout_exercise = database.add_workout_exercise(workout["id"], pushups["id"])
+    database.add_workout_set(
+        workout["id"],
+        workout_exercise["id"],
+        SetWrite(occurredAt="2026-10-30T09:15", repetitions=5, resistanceKind="bodyweight"),
     )
-    assert [item["exercise"]["id"] for item in database.rotations()[0]["members"]] == [
-        due,
-        newcomer_a,
-        another,
-        early,
-    ]
-    database.update_set(next_set["id"], set_payload(time="10:00"))
-    assert [item["exercise"]["id"] for item in database.rotations()[0]["members"]] == [
-        due,
-        another,
-        newcomer_a,
-        early,
-    ]
-    database.set_rotation_members(rotation_id, [due, newcomer_a, early, another])
-    database.update_set(next_set["id"], set_payload(time="09:00"))
-    assert [item["exercise"]["id"] for item in database.rotations()[0]["members"]] == [
-        due,
-        newcomer_a,
-        early,
-        another,
-    ]
-    database.add_set(due, day.isoformat(), set_payload())
-    day += timedelta(days=1)
-    assert database.rotations()[0]["dueExerciseId"] == early
-    assert first["id"] != next_set["id"]
+    members = database.rotations(day_value="2026-10-31")[0]["members"]
+    assert members[1]["lastDoneDate"] == "2026-10-30"
+    assert database.rotations()[0]["active"] is True
 
 
 def test_rotation_state_survives_backup_restore_and_archive_removes_member(database):
     exercise = next(item for item in database.list_exercises("active", "Push-ups", None))
     rotation = database.create_rotation("Cycle")
     database.set_rotation_members(rotation["id"], [exercise["id"]])
-    database.activate_rotation(rotation["id"], exercise["id"])
+    database.activate_rotation(rotation["id"])
     backup = database.create_backup("on-demand")
     database.delete_rotation(rotation["id"])
     database.restore_backup(backup["id"], "RESTORE")
@@ -1234,59 +1229,21 @@ def test_rotation_state_survives_backup_restore_and_archive_removes_member(datab
     assert restored["members"][0]["exercise"]["id"] == exercise["id"]
     database.archive_exercise(exercise["id"])
     assert database.rotations()[0]["members"] == []
-    assert database.rotations()[0]["dueExerciseId"] is None
 
 
 def test_rotation_archive_and_restore_preserve_members_and_deactivate(database):
     exercise = database.list_exercises("active", "Push", None)[0]
     rotation = database.create_rotation("Archived cycle")
     database.set_rotation_members(rotation["id"], [exercise["id"]])
-    database.activate_rotation(rotation["id"], exercise["id"])
-
+    database.activate_rotation(rotation["id"])
     archived = database.archive_rotation(rotation["id"])
-
     assert archived["active"] is False
     assert archived["archivedAt"]
     assert database.rotations() == []
     assert database.rotations("archived")[0]["members"][0]["exercise"]["id"] == exercise["id"]
-
     restored = database.archive_rotation(rotation["id"], archived=False)
     assert restored["archivedAt"] is None
     assert [item["id"] for item in database.rotations()] == [rotation["id"]]
-
-
-def test_logging_skipped_due_exercise_marks_it_completed_today(database):
-    exercise = next(item for item in database.list_exercises("active", "Push-ups", None))
-    rotation = database.create_rotation("Cycle")
-    database.set_rotation_members(rotation["id"], [exercise["id"]])
-    database.activate_rotation(rotation["id"], exercise["id"])
-    database.skip_rotation_today(rotation["id"])
-    database.add_set(exercise["id"], database.today().isoformat(), set_payload())
-    assert database.rotations()[0]["resolvedToday"] == "completed"
-
-
-def test_rotation_allows_duplicate_slots_and_advances_one_slot_at_a_time(database, monkeypatch):
-    day = date(2026, 10, 20)
-    monkeypatch.setattr(
-        database,
-        "now_local",
-        lambda: datetime.combine(day, datetime.min.time()).replace(
-            hour=20, tzinfo=database.settings.timezone
-        ),
-    )
-    exercise = next(item for item in database.list_exercises("active", "Squats", None))
-    rotation = database.create_rotation("Repeat squats")
-    database.set_rotation_members(rotation["id"], [exercise["id"], exercise["id"]])
-    assert [member["position"] for member in database.rotations()[0]["members"]] == [0, 1]
-    database.activate_rotation(rotation["id"], first_position=0)
-    database.add_set(exercise["id"], day.isoformat(), set_payload())
-    day += timedelta(days=1)
-    rotated = database.rotations()[0]
-    assert rotated["duePosition"] == 1
-    assert rotated["dueExerciseId"] == exercise["id"]
-    database.add_set(exercise["id"], day.isoformat(), set_payload())
-    day += timedelta(days=1)
-    assert database.rotations()[0]["duePosition"] == 0
 
 
 def test_rotation_recommendations_return_one_occurrence_per_exercise_day(database, monkeypatch):

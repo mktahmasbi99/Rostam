@@ -8,8 +8,6 @@ import { ExercisePicker } from "./ExercisePicker";
 vi.mock("../lib/api", () => ({
   api: {
     rotations: vi.fn(),
-    skipRotation: vi.fn(),
-    undoRotationSkip: vi.fn(),
     exercises: vi.fn(),
     exerciseRecommendations: vi.fn(),
     updateRecommendationPause: vi.fn(),
@@ -54,20 +52,18 @@ beforeEach(() => {
 });
 
 describe("ExercisePicker", () => {
-  it("opens the active rotation and marks its due exercise added today", async () => {
-    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, dueExerciseId: exercise.id, resolvedToday: "completed", members: [{ exercise, lastDoneDate: "2026-09-17", daysSinceLastDone: 0 }] }]);
-    render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[exercise.id]} onChoose={vi.fn()} onClose={vi.fn()} />);
+  it("opens the active rotation and ranks its first selectable exercise next", async () => {
+    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, members: [{ exercise, lastDoneDate: "2026-09-17", daysSinceLastDone: 0 }] }]);
+    render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
     expect(await screen.findByRole("button", { name: "Rotation" })).toHaveClass("selected");
-    expect(screen.getByText("Added today")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Push-ups/ })).toBeDisabled();
-    expect(screen.queryByRole("button", { name: "Skip exercise" })).not.toBeInTheDocument();
+    expect(screen.getByText("Up next")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Push-ups/ })).toBeEnabled();
   });
 
   it("searches the active rotation and reloads its current members when reopened", async () => {
     const squat = { ...exercise, id: 4, name: "Squat" };
     const activeRotation = {
-      id: 1, name: "Morning", active: true, dueExerciseId: exercise.id, duePosition: 0,
-      resolvedToday: null,
+      id: 1, name: "Morning", active: true,
       members: [
         { exercise, position: 0, lastDoneDate: null, daysSinceLastDone: null },
         { exercise: squat, position: 1, lastDoneDate: null, daysSinceLastDone: null },
@@ -81,10 +77,24 @@ describe("ExercisePicker", () => {
     expect(screen.queryByRole("button", { name: /Push-ups/ })).not.toBeInTheDocument();
 
     first.unmount();
-    vi.mocked(api.rotations).mockResolvedValue([{ ...activeRotation, members: [activeRotation.members[1]], dueExerciseId: squat.id }]);
+    vi.mocked(api.rotations).mockResolvedValue([{ ...activeRotation, members: [activeRotation.members[1]] }]);
     render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
     expect(await screen.findByRole("button", { name: /Squat/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Push-ups/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps paused members in the rotation and marks the next selectable member", async () => {
+    const paused = { ...exercise, id: 7, name: "Paused press", recommendationPausedForever: true };
+    const next = { ...exercise, id: 8, name: "Next press" };
+    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, members: [
+      { exercise: paused, lastDoneDate: null, daysSinceLastDone: null, paused: true },
+      { exercise: next, lastDoneDate: null, daysSinceLastDone: null, paused: false },
+    ] }]);
+    render(<ExercisePicker day="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText("Paused press")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Paused press/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Next press/ })).toBeEnabled();
+    expect(screen.getByText("Up next")).toBeInTheDocument();
   });
 
   it("keeps the library and its measurement filters as the default view", async () => {
@@ -151,15 +161,15 @@ describe("ExercisePicker", () => {
     const splitSquats = { ...exercise, id: 5, name: "Split Squats", primaryMuscle: "quadriceps" };
     vi.mocked(api.exerciseRecommendations).mockResolvedValueOnce({
       groups: [
-        { muscle: "chest", muscleName: "Chest", lastTrainedDate: "2026-09-11", daysSinceLastTrained: 6, exercises: [{ exercise, lastDoneDate: "2026-09-11", daysSinceLastDone: 6, paused: false }] },
-        { muscle: "abs", muscleName: "Abs", lastTrainedDate: "2026-09-13", daysSinceLastTrained: 4, exercises: [{ exercise: sidePlank, lastDoneDate: "2026-09-13", daysSinceLastDone: 4, paused: false }] },
+        { muscle: "chest", muscleName: "Chest", lastTrainedDate: "2026-09-19", daysSinceLastTrained: 6, exercises: [{ exercise, lastDoneDate: "2026-09-19", daysSinceLastDone: 6, paused: false }] },
+        { muscle: "abs", muscleName: "Abs", lastTrainedDate: "2026-09-21", daysSinceLastTrained: 4, exercises: [{ exercise: sidePlank, lastDoneDate: "2026-09-21", daysSinceLastDone: 4, paused: false }] },
         { muscle: "quadriceps", muscleName: "Quadriceps", lastTrainedDate: "2026-09-23", daysSinceLastTrained: 2, exercises: [{ exercise: splitSquats, lastDoneDate: "2026-09-23", daysSinceLastDone: 2, paused: false }, { exercise: squats, lastDoneDate: "2026-09-14", daysSinceLastDone: 11, paused: false }] },
       ],
       unclassified: [],
       neverTried: [],
       allExercises: [
-        { exercise, lastDoneDate: "2026-09-11", daysSinceLastDone: 6, paused: false },
-        { exercise: sidePlank, lastDoneDate: "2026-09-13", daysSinceLastDone: 4, paused: false },
+        { exercise, lastDoneDate: "2026-09-19", daysSinceLastDone: 6, paused: false },
+        { exercise: sidePlank, lastDoneDate: "2026-09-21", daysSinceLastDone: 4, paused: false },
         { exercise: splitSquats, lastDoneDate: "2026-09-23", daysSinceLastDone: 2, paused: false },
         { exercise: squats, lastDoneDate: "2026-09-14", daysSinceLastDone: 11, paused: false },
       ],

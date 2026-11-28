@@ -42,7 +42,7 @@ def test_day_exercise_endpoints_persist_empty_cards_without_counting_them(databa
     assert client.get(f"/api/days/{day}").json()["sections"][0]["sets"] == [saved.json()]
 
 
-def test_rotation_endpoints_manage_members_and_skip(database, monkeypatch):
+def test_rotation_endpoints_manage_members_and_activate(database, monkeypatch):
     monkeypatch.setattr(main, "database", database)
     client = TestClient(main.app)
     exercise_ids = [item["id"] for item in database.list_exercises("active", "", None)[:2]]
@@ -55,16 +55,9 @@ def test_rotation_endpoints_manage_members_and_skip(database, monkeypatch):
         ).status_code
         == 200
     )
-    assert (
-        client.post(
-            f"/api/rotations/{rotation_id}/activate", json={"firstExerciseId": exercise_ids[0]}
-        ).json()["dueExerciseId"]
-        == exercise_ids[0]
-    )
-    assert (
-        client.post(f"/api/rotations/{rotation_id}/skip-today").json()["resolvedToday"] == "skipped"
-    )
-    assert client.delete(f"/api/rotations/{rotation_id}/skip-today").json()["resolvedToday"] is None
+    activated = client.post(f"/api/rotations/{rotation_id}/activate", json={})
+    assert activated.json()["active"] is True
+    assert "dueExerciseId" not in activated.json()
     assert (
         client.patch(f"/api/rotations/{rotation_id}", json={"name": "Evening"}).json()["name"]
         == "Evening"
@@ -86,7 +79,40 @@ def test_rotation_archive_endpoints(database, monkeypatch):
     assert client.get("/api/rotations").json()[0]["id"] == rotation_id
 
 
-def test_rotation_api_accepts_repeats_and_recommends_daily_history(database, monkeypatch):
+def test_rotation_list_uses_requested_day_and_keeps_paused_member(database, monkeypatch):
+    monkeypatch.setattr(main, "database", database)
+    client = TestClient(main.app)
+    exercise = next(item for item in database.list_exercises("active", "Push-ups", None))
+    rotation_id = client.post("/api/rotations", json={"name": "History"}).json()["id"]
+    client.put(f"/api/rotations/{rotation_id}/members", json={"exerciseIds": [exercise["id"]]})
+    database.update_recommendation_pause(exercise["id"], "forever")
+    last_day = database.today() - timedelta(days=2)
+    database.add_set(
+        exercise["id"],
+        last_day.isoformat(),
+        SimpleNamespace(
+            time="08:00",
+            repetitions=5,
+            durationMinutes=None,
+            durationSeconds=None,
+            holdMinutes=None,
+            holdSeconds=None,
+            resistanceKind="bodyweight",
+            weightKg=None,
+            enrollInRotation=None,
+        ),
+    )
+
+    before = client.get(f"/api/rotations?day={last_day - timedelta(days=1)}").json()[0]["members"][
+        0
+    ]
+    current = client.get("/api/rotations").json()[0]["members"][0]
+    assert before["lastDoneDate"] is None
+    assert current["lastDoneDate"] == last_day.isoformat()
+    assert current["paused"] is True
+
+
+def test_rotation_api_deduplicates_members_and_recommends_daily_history(database, monkeypatch):
     monkeypatch.setattr(main, "database", database)
     client = TestClient(main.app)
     exercise_id = next(item["id"] for item in database.list_exercises("active", "Squats", None))
@@ -96,9 +122,13 @@ def test_rotation_api_accepts_repeats_and_recommends_daily_history(database, mon
         json={"exerciseIds": [exercise_id, exercise_id]},
     )
     assert saved.status_code == 200
-    assert [item["position"] for item in saved.json()["members"]] == [0, 1]
-    activated = client.post(f"/api/rotations/{rotation_id}/activate", json={"firstPosition": 1})
-    assert activated.json()["duePosition"] == 1
+    assert [item["position"] for item in saved.json()["members"]] == [0]
+    activated = client.post(f"/api/rotations/{rotation_id}/activate", json={})
+    assert activated.json()["active"] is True
+    selected_day = (database.today() - timedelta(days=3)).isoformat()
+    response = client.get(f"/api/rotations?day={selected_day}")
+    assert response.status_code == 200
+    assert client.get("/api/rotations").json()[0]["members"][0]["lastDoneDate"] is None
 
     day = database.today().isoformat()
     payload = SimpleNamespace(

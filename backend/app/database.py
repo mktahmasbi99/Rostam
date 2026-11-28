@@ -1928,6 +1928,21 @@ class RostamDatabase:
             ).fetchall()
             return [self._serialize_exercise(row, connection) for row in rows]
 
+    def _last_done_dates(
+        self, connection: sqlite3.Connection, exercise_ids: list[int], day_value: str
+    ) -> dict[int, str]:
+        if not exercise_ids:
+            return {}
+        placeholders = ",".join("?" for _ in exercise_ids)
+        return {
+            row["exercise_id"]: row["last_done_date"]
+            for row in connection.execute(
+                f"SELECT exercise_id, MAX(entry_date) AS last_done_date FROM exercise_sets "
+                f"WHERE exercise_id IN ({placeholders}) AND entry_date <= ? GROUP BY exercise_id",
+                (*exercise_ids, day_value),
+            )
+        }
+
     def exercise_recommendations(
         self,
         day_value: str,
@@ -1956,15 +1971,16 @@ class RostamDatabase:
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT e.*, MAX(s.entry_date) AS last_done_date,
+                SELECT e.*,
                     EXISTS(SELECT 1 FROM exercise_sets h WHERE h.exercise_id = e.id) AS has_history
-                FROM exercises e LEFT JOIN exercise_sets s
-                    ON s.exercise_id = e.id AND s.entry_date <= ?
+                FROM exercises e
                 WHERE e.archived_at IS NULL
                 GROUP BY e.id
-                """,
-                (day_value,),
+                """
             ).fetchall()
+            last_done_dates = self._last_done_dates(
+                connection, [row["id"] for row in rows], day_value
+            )
             items = []
             for row in rows:
                 exercise = self._serialize_exercise(row, connection)
@@ -1986,7 +2002,7 @@ class RostamDatabase:
                 )
                 if paused and not (include_paused or normalized_query):
                     continue
-                last_done = row["last_done_date"]
+                last_done = last_done_dates.get(row["id"])
                 items.append(
                     {
                         "exercise": exercise,
@@ -3332,11 +3348,14 @@ class RostamDatabase:
                 receipt[0] if receipt else None,
             ),
         )
-        if active and day_value == self.today().isoformat():
-            self._roll_rotation(connection, active["id"])
-            if first_today and not member and getattr(payload, "enrollInRotation", None):
-                self._enroll_today(connection, active["id"], exercise_id, day_value)
-            self._resolve_due_if_logged(connection, active["id"], day_value)
+        if (
+            active
+            and day_value == self.today().isoformat()
+            and first_today
+            and not member
+            and getattr(payload, "enrollInRotation", None)
+        ):
+            self._enroll_today(connection, active["id"], exercise_id, day_value)
         row = connection.execute(
             "SELECT * FROM exercise_sets WHERE id = ?", (cursor.lastrowid,)
         ).fetchone()
@@ -3404,13 +3423,6 @@ class RostamDatabase:
                     set_id,
                 ),
             )
-            if (
-                current["workout_exercise_id"] is None
-                and current["entry_date"] == self.today().isoformat()
-            ):
-                active = connection.execute("SELECT id FROM rotations WHERE active = 1").fetchone()
-                if active:
-                    self._reorder_enrolled_today(connection, active["id"], current["entry_date"])
             connection.commit()
             return self._serialize_set(
                 connection.execute("SELECT * FROM exercise_sets WHERE id = ?", (set_id,)).fetchone()
@@ -3436,20 +3448,6 @@ class RostamDatabase:
                     "DELETE FROM day_exercises WHERE entry_date = ? AND exercise_id = ?",
                     (row["entry_date"], row["exercise_id"]),
                 )
-            if row["workout_exercise_id"] is None and row["entry_date"] == self.today().isoformat():
-                active = connection.execute("SELECT * FROM rotations WHERE active = 1").fetchone()
-                if active:
-                    self._reorder_enrolled_today(connection, active["id"], row["entry_date"])
-                if active and active["due_exercise_id"] == row["exercise_id"]:
-                    remaining = connection.execute(
-                        "SELECT 1 FROM exercise_sets WHERE workout_exercise_id IS NULL AND entry_date = ? AND exercise_id = ?",
-                        (row["entry_date"], row["exercise_id"]),
-                    ).fetchone()
-                    if not remaining and active["resolved_kind"] == "completed":
-                        connection.execute(
-                            "UPDATE rotations SET resolved_date = NULL, resolved_kind = NULL WHERE id = ?",
-                            (active["id"],),
-                        )
             connection.commit()
 
     def _rotation_ids(self, connection: sqlite3.Connection, rotation_id: int) -> list[int]:
@@ -3487,165 +3485,23 @@ class RostamDatabase:
             raise DomainError("Rotation not found.")
         return row
 
-    def _next_rotation_position(
-        self, connection: sqlite3.Connection, rotation_id: int
-    ) -> tuple[int | None, int | None] | None:
-        row = self._rotation_row(connection, rotation_id)
-        today = self.today().isoformat()
-        ids = self._rotation_ids(connection, rotation_id)
-        due_position = row["due_position"]
-        if due_position is None or not 0 <= due_position < len(ids):
-            due_position = 0 if ids else None
-            due = ids[due_position] if due_position is not None else None
-            return due, due_position
-        elif row["resolved_date"] and row["resolved_date"] < today:
-            start = due_position
-            due = ids[start]
-            for step in range(1, len(ids) + 1):
-                candidate_position = (start + step) % len(ids)
-                candidate = ids[candidate_position]
-                newly_completed = connection.execute(
-                    "SELECT 1 FROM rotation_members m WHERE m.rotation_id = ? "
-                    "AND m.position = ? AND m.enrolled_date = ? AND EXISTS ("
-                    "SELECT 1 FROM exercise_sets s WHERE s.exercise_id = m.exercise_id "
-                    "AND s.workout_exercise_id IS NULL AND s.entry_date = m.enrolled_date)",
-                    (rotation_id, candidate_position, row["resolved_date"]),
-                ).fetchone()
-                if not newly_completed:
-                    due = candidate
-                    due_position = candidate_position
-                    break
-            return due, due_position
-        return None
-
-    def _roll_rotation(self, connection: sqlite3.Connection, rotation_id: int) -> None:
-        position = self._next_rotation_position(connection, rotation_id)
-        if position is not None:
-            connection.execute(
-                "UPDATE rotations SET due_exercise_id = ?, due_position = ?, resolved_date = NULL, "
-                "resolved_kind = NULL WHERE id = ?",
-                (*position, rotation_id),
-            )
-
-    def _resolve_due_if_logged(
-        self, connection: sqlite3.Connection, rotation_id: int, day: str
-    ) -> None:
-        row = self._rotation_row(connection, rotation_id)
-        if row["due_exercise_id"] is None:
-            return
-        logged = connection.execute(
-            "SELECT 1 FROM exercise_sets WHERE workout_exercise_id IS NULL AND entry_date = ? AND exercise_id = ? LIMIT 1",
-            (day, row["due_exercise_id"]),
-        ).fetchone()
-        if logged:
-            connection.execute(
-                "UPDATE rotations SET resolved_date = ?, resolved_kind = 'completed' WHERE id = ?",
-                (day, rotation_id),
-            )
-
     def _remove_from_rotations(self, connection: sqlite3.Connection, exercise_id: int) -> None:
         rotations = connection.execute(
-            "SELECT DISTINCT rotation_id FROM rotation_members WHERE exercise_id = ?",
-            (exercise_id,),
+            "SELECT rotation_id FROM rotation_members WHERE exercise_id = ?", (exercise_id,)
         ).fetchall()
         for row in rotations:
             rotation_id = row["rotation_id"]
-            rotation = self._rotation_row(connection, rotation_id)
-            due_member = (
-                connection.execute(
-                    "SELECT member_id FROM rotation_members WHERE rotation_id = ? AND position = ?",
-                    (rotation_id, rotation["due_position"]),
-                ).fetchone()
-                if rotation["due_position"] is not None
-                else None
-            )
             connection.execute(
                 "DELETE FROM rotation_members WHERE rotation_id = ? AND exercise_id = ?",
                 (rotation_id, exercise_id),
             )
             remaining = connection.execute(
-                "SELECT member_id, exercise_id FROM rotation_members WHERE rotation_id = ? ORDER BY position",
+                "SELECT member_id FROM rotation_members WHERE rotation_id = ? ORDER BY position",
                 (rotation_id,),
             ).fetchall()
             self._set_rotation_order(
                 connection, rotation_id, [item["member_id"] for item in remaining]
             )
-            next_position = next(
-                (
-                    i
-                    for i, item in enumerate(remaining)
-                    if due_member and item["member_id"] == due_member["member_id"]
-                ),
-                0 if remaining else None,
-            )
-            due_id = remaining[next_position]["exercise_id"] if next_position is not None else None
-            connection.execute(
-                "UPDATE rotations SET due_exercise_id = ?, due_position = ? WHERE id = ?",
-                (due_id, next_position, rotation_id),
-            )
-            self._roll_rotation(connection, rotation_id)
-
-    def _reorder_enrolled_today(
-        self, connection: sqlite3.Connection, rotation_id: int, day: str
-    ) -> None:
-        row = self._rotation_row(connection, rotation_id)
-        ids = self._rotation_ids(connection, rotation_id)
-        due = row["due_exercise_id"]
-        due_position = row["due_position"]
-        newcomers = connection.execute(
-            "SELECT member_id, exercise_id FROM rotation_members WHERE rotation_id = ? AND enrolled_date = ? "
-            "AND auto_order = 1",
-            (rotation_id, day),
-        ).fetchall()
-        newcomer_ids = {item["member_id"] for item in newcomers if item["exercise_id"] != due}
-        if not newcomer_ids or due not in ids or due_position is None:
-            return
-        ordered_new = sorted(
-            newcomer_ids,
-            key=lambda member_id: (
-                connection.execute(
-                    "SELECT MIN(s.occurred_at) FROM exercise_sets s JOIN rotation_members m "
-                    "ON s.exercise_id = m.exercise_id WHERE s.workout_exercise_id IS NULL AND m.member_id = ? AND entry_date = ?",
-                    (member_id, day),
-                ).fetchone()[0]
-                or "9999",
-                connection.execute(
-                    "SELECT enroll_sequence FROM rotation_members WHERE member_id = ?",
-                    (member_id,),
-                ).fetchone()[0],
-            ),
-        )
-        member_rows = connection.execute(
-            "SELECT member_id, exercise_id FROM rotation_members WHERE rotation_id = ? ORDER BY position",
-            (rotation_id,),
-        ).fetchall()
-        remaining = [item for item in member_rows if item["member_id"] not in newcomer_ids]
-        due_member = next(
-            (
-                item
-                for item in remaining
-                if item["member_id"]
-                == connection.execute(
-                    "SELECT member_id FROM rotation_members WHERE rotation_id = ? AND position = ?",
-                    (rotation_id, due_position),
-                ).fetchone()["member_id"]
-            ),
-            None,
-        )
-        if due_member is None:
-            return
-        at = remaining.index(due_member) + 1
-        new_rows = [
-            connection.execute(
-                "SELECT member_id, exercise_id FROM rotation_members WHERE member_id = ?",
-                (member_id,),
-            ).fetchone()
-            for member_id in ordered_new
-        ]
-        ordered_members = remaining[:at] + new_rows + remaining[at:]
-        self._set_rotation_order(
-            connection, rotation_id, [item["member_id"] for item in ordered_members]
-        )
 
     def _enroll_today(
         self, connection: sqlite3.Connection, rotation_id: int, exercise_id: int, day: str
@@ -3666,11 +3522,14 @@ class RostamDatabase:
                 sequence,
             ),
         )
-        self._reorder_enrolled_today(connection, rotation_id, day)
 
-    def _serialize_rotation(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
-        ids = self._rotation_ids(connection, row["id"])
-        today = self.today().isoformat()
+    def _serialize_rotation(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, day_value: str | None = None
+    ) -> dict:
+        ids = list(dict.fromkeys(self._rotation_ids(connection, row["id"])))
+        day = self._parse_day(day_value or self.today().isoformat())
+        day_text = day.isoformat()
+        last_done_dates = self._last_done_dates(connection, ids, day_text)
         members = []
         for position, exercise_id in enumerate(ids):
             exercise = connection.execute(
@@ -3678,39 +3537,34 @@ class RostamDatabase:
                 "AS has_history FROM exercises e WHERE e.id = ?",
                 (exercise_id,),
             ).fetchone()
-            last = connection.execute(
-                "SELECT MAX(entry_date) FROM exercise_sets WHERE workout_exercise_id IS NULL AND exercise_id = ? "
-                "AND entry_date <= ?",
-                (exercise_id, today),
-            ).fetchone()[0]
+            last = last_done_dates.get(exercise_id)
             members.append(
                 {
                     "exercise": self._serialize_exercise(exercise, connection),
                     "position": position,
                     "lastDoneDate": last,
-                    "daysSinceLastDone": (self.today() - date.fromisoformat(last)).days
-                    if last
-                    else None,
+                    "daysSinceLastDone": (day - date.fromisoformat(last)).days if last else None,
+                    "paused": bool(exercise["recommendation_paused_forever"])
+                    or bool(
+                        exercise["recommendation_paused_until"]
+                        and date.fromisoformat(exercise["recommendation_paused_until"])
+                        > self.today()
+                    ),
                 }
             )
         return {
             "id": row["id"],
             "name": row["name"],
             "active": bool(row["active"]),
-            "dueExerciseId": row["due_exercise_id"],
-            "duePosition": row["due_position"],
-            "resolvedToday": row["resolved_kind"] if row["resolved_date"] == today else None,
             "archivedAt": row["archived_at"],
             "members": members,
         }
 
-    def rotations(self, status: str = "active") -> list[dict]:
+    def rotations(self, status: str = "active", day_value: str | None = None) -> list[dict]:
         if status not in {"active", "archived", "all"}:
             raise DomainError("Rotation status must be active, archived, or all.")
         with self.connect() as connection:
-            snapshot = self._snapshot_connection.get() is not None
-            if not snapshot:
-                connection.execute("BEGIN IMMEDIATE")
+            day = self._parse_day(day_value or self.today().isoformat())
             archived_filter = (
                 " WHERE archived_at IS NULL"
                 if status == "active"
@@ -3723,21 +3577,17 @@ class RostamDatabase:
             for row in rows:
                 rotation_id = row["id"]
                 rotation = self._rotation_row(connection, rotation_id)
-                if snapshot:
-                    item = self._serialize_rotation(connection, rotation)
-                    if rotation["active"]:
-                        position = self._next_rotation_position(connection, rotation_id)
-                        if position is not None:
-                            item["dueExerciseId"], item["duePosition"] = position
-                            item["resolvedToday"] = None
-                else:
-                    if rotation["active"]:
-                        self._roll_rotation(connection, rotation_id)
-                        rotation = self._rotation_row(connection, rotation_id)
-                    item = self._serialize_rotation(connection, rotation)
+                item = self._serialize_rotation(connection, rotation, day.isoformat())
+                item["members"].sort(
+                    key=lambda member: (
+                        member["lastDoneDate"] is not None,
+                        member["lastDoneDate"] or "",
+                        member["exercise"]["name"].casefold(),
+                    )
+                )
+                for position, member in enumerate(item["members"]):
+                    member["position"] = position
                 result.append(item)
-            if not snapshot:
-                connection.commit()
             return result
 
     def rotation_recommendations(self, days: int) -> list[dict]:
@@ -3816,6 +3666,7 @@ class RostamDatabase:
             return self._serialize_rotation(connection, self._rotation_row(connection, row["id"]))
 
     def set_rotation_members(self, rotation_id: int, exercise_ids: list[int]) -> dict:
+        exercise_ids = list(dict.fromkeys(exercise_ids))
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._rotation_row(connection, rotation_id)
@@ -3828,12 +3679,6 @@ class RostamDatabase:
                 "WHERE rotation_id = ? ORDER BY position",
                 (rotation_id,),
             ).fetchall()
-            old_due_position = self._rotation_row(connection, rotation_id)["due_position"]
-            old_due_member = (
-                old[old_due_position]["member_id"]
-                if old_due_position is not None and old_due_position < len(old)
-                else None
-            )
             unused = list(old)
             ordered_member_ids = []
             for position, exercise_id in enumerate(exercise_ids):
@@ -3865,46 +3710,20 @@ class RostamDatabase:
                     "UPDATE rotation_members SET position = ? WHERE member_id = ?",
                     (position, member_id),
                 )
-            next_due_position = (
-                ordered_member_ids.index(old_due_member)
-                if old_due_member in ordered_member_ids
-                else (0 if exercise_ids else None)
-            )
-            next_due = exercise_ids[next_due_position] if next_due_position is not None else None
-            connection.execute(
-                "UPDATE rotations SET due_exercise_id = ?, due_position = ? WHERE id = ?",
-                (next_due, next_due_position, rotation_id),
-            )
             connection.execute(
                 "UPDATE rotation_members SET auto_order = 0 WHERE rotation_id = ?", (rotation_id,)
             )
-            self._roll_rotation(connection, rotation_id)
             connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
 
-    def activate_rotation(
-        self,
-        rotation_id: int,
-        first_exercise_id: int | None = None,
-        *,
-        first_position: int | None = None,
-    ) -> dict:
+    def activate_rotation(self, rotation_id: int) -> dict:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._rotation_row(connection, rotation_id)
-            ids = self._rotation_ids(connection, rotation_id)
-            if first_position is None:
-                first_position = ids.index(first_exercise_id) if first_exercise_id in ids else -1
-            if first_position < 0 or first_position >= len(ids):
-                raise DomainError("Choose an exercise in this rotation to start with.")
-            first_exercise_id = ids[first_position]
+            if not self._rotation_ids(connection, rotation_id):
+                raise DomainError("Add exercises to this rotation first.")
             connection.execute("UPDATE rotations SET active = 0 WHERE active = 1")
-            connection.execute(
-                "UPDATE rotations SET active = 1, due_exercise_id = ?, due_position = ?, "
-                "resolved_date = NULL, resolved_kind = NULL WHERE id = ?",
-                (first_exercise_id, first_position, rotation_id),
-            )
-            self._resolve_due_if_logged(connection, rotation_id, self.today().isoformat())
+            connection.execute("UPDATE rotations SET active = 1 WHERE id = ?", (rotation_id,))
             connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
 
@@ -3914,32 +3733,6 @@ class RostamDatabase:
             if row["active"]:
                 connection.execute("UPDATE rotations SET active = 0 WHERE id = ?", (rotation_id,))
                 connection.commit()
-            return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
-
-    def skip_rotation_today(self, rotation_id: int, undo: bool = False) -> dict:
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            self._roll_rotation(connection, rotation_id)
-            row = self._rotation_row(connection, rotation_id)
-            if not row["active"] or row["due_exercise_id"] is None:
-                raise DomainError("Activate a rotation with members first.")
-            today = self.today().isoformat()
-            if undo:
-                if row["resolved_date"] != today or row["resolved_kind"] != "skipped":
-                    raise DomainError("There is no skip to undo today.")
-                connection.execute(
-                    "UPDATE rotations SET resolved_date = NULL, resolved_kind = NULL WHERE id = ?",
-                    (rotation_id,),
-                )
-                self._resolve_due_if_logged(connection, rotation_id, today)
-            else:
-                if row["resolved_date"] == today:
-                    raise DomainError("Today's due exercise is already resolved.")
-                connection.execute(
-                    "UPDATE rotations SET resolved_date = ?, resolved_kind = 'skipped' WHERE id = ?",
-                    (today, rotation_id),
-                )
-            connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
 
     def create_backup(self, category: str) -> dict:

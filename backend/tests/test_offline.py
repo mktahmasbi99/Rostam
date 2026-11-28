@@ -33,7 +33,7 @@ def test_snapshot_contains_complete_history_and_images(database, monkeypatch):
 
     rotation = database.create_rotation("Snapshot rotation")
     database.set_rotation_members(rotation["id"], [exercise_id])
-    database.activate_rotation(rotation["id"], exercise_id)
+    database.activate_rotation(rotation["id"])
 
     export = client.get("/api/offline/snapshot")
     assert export.status_code == 200

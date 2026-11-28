@@ -610,8 +610,10 @@ def get_prefill(exercise_id: int, day: str, time: str | None = None) -> dict:
 
 
 @app.get("/api/rotations")
-def list_rotations(status: str = Query("active", pattern="^(active|archived|all)$")) -> list[dict]:
-    return database.rotations(status)
+def list_rotations(
+    status: str = Query("active", pattern="^(active|archived|all)$"), day: str | None = None
+) -> list[dict]:
+    return database.rotations(status, day)
 
 
 @app.post("/api/rotations", status_code=201)
@@ -646,24 +648,12 @@ def set_rotation_members(rotation_id: int, payload: RotationMembers) -> dict:
 
 @app.post("/api/rotations/{rotation_id}/activate")
 def activate_rotation(rotation_id: int, payload: RotationActivation) -> dict:
-    return database.activate_rotation(
-        rotation_id, payload.firstExerciseId, first_position=payload.firstPosition
-    )
+    return database.activate_rotation(rotation_id)
 
 
 @app.post("/api/rotations/{rotation_id}/deactivate")
 def deactivate_rotation(rotation_id: int) -> dict:
     return database.deactivate_rotation(rotation_id)
-
-
-@app.post("/api/rotations/{rotation_id}/skip-today")
-def skip_rotation_today(rotation_id: int) -> dict:
-    return database.skip_rotation_today(rotation_id)
-
-
-@app.delete("/api/rotations/{rotation_id}/skip-today")
-def undo_rotation_skip(rotation_id: int) -> dict:
-    return database.skip_rotation_today(rotation_id, undo=True)
 
 
 @app.post("/api/days/{day}/exercises/{exercise_id}/sets", status_code=201)

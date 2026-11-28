@@ -33,7 +33,29 @@ export async function readOfflineApi(path: string): Promise<unknown> {
     }
     case "/api/rotations": {
       const rotations = await getOfflineRecord<Rotation[]>(url.pathname);
-      return rotations?.filter((rotation) => statusMatches(rotation, params.get("status")));
+      if (!rotations) return undefined;
+      const config = await getOfflineRecord<{ today: string }>("/api/config");
+      const day = params.get("day") ?? config?.today;
+      return Promise.all(rotations.filter((rotation) => statusMatches(rotation, params.get("status")))
+        .map(async (rotation) => {
+          const uniqueMembers = [...new Map(rotation.members.map((member) => [member.exercise.id, member])).values()];
+          const members = await Promise.all(uniqueMembers.map(async (member) => {
+            const history = await getOfflineRecord<ExerciseHistorySession[]>(`/api/exercises/${member.exercise.id}/history`);
+            const lastDoneDate = history
+              ? history.filter((session) => !day || session.date <= day)
+                .reduce<string | null>((latest, session) => !latest || session.date > latest ? session.date : latest, null)
+              : member.lastDoneDate;
+            return { ...member, lastDoneDate, daysSinceLastDone: lastDoneDate && day
+              ? Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${lastDoneDate}T00:00:00Z`)) / 86400000)
+              : member.daysSinceLastDone,
+              paused: Boolean(member.exercise.recommendationPausedForever ||
+                (member.exercise.recommendationPausedUntil && member.exercise.recommendationPausedUntil > (config?.today ?? day ?? ""))) };
+          }));
+          members.sort((left, right) => Number(left.lastDoneDate !== null) - Number(right.lastDoneDate !== null) ||
+            (left.lastDoneDate ?? "").localeCompare(right.lastDoneDate ?? "") ||
+            left.exercise.name.toLocaleLowerCase().localeCompare(right.exercise.name.toLocaleLowerCase()));
+          return { ...rotation, members: members.map((member, position) => ({ ...member, position })) };
+        }));
     }
     case "/api/notes":
     case "/api/photos": {
