@@ -60,6 +60,9 @@ for (const choice of ["Just record it", "Add to rotation"]) {
     await page.getByRole("button", { name: "Add to day", exact: true }).click();
     await page.getByRole("menuitem", { name: /Add exercise/ }).click();
     await expect(page.getByText("Up next", { exact: true })).toBeVisible();
+    const upNext = page.locator(".rotation-result.due");
+    const widths = await upNext.evaluate((button) => [button.parentElement.getBoundingClientRect().width, button.getBoundingClientRect().width]);
+    expect(Math.abs(widths[0] - widths[1])).toBeLessThanOrEqual(1);
     await page.getByRole("button", { name: "Go to exercise library", exact: true }).click();
     await page.getByPlaceholder("Search exercises", { exact: true }).fill("Checkbox regression");
     await page.getByRole("button", { name: /Checkbox regression/ }).click();
