@@ -94,6 +94,8 @@ npm run build
 
 The container stores the SQLite database and all backups under `/data`. Photos are compressed JPEG BLOBs in that database, so photo-containing backups are larger but remain self-contained. The sample Compose file mounts that directory from `deploy/data` and expects the private GHCR image.
 
+Use `ghcr.io/mktahmasbi99/rostam:latest` for the current `master` build or `ghcr.io/mktahmasbi99/rostam:dev` for the current development build. To pin a numbered release, use its `vX.Y.Z` image tag. Changes publish to `dev` before promotion to `master`. See the release workflow in [AGENTS.md](AGENTS.md#development-and-releases).
+
 ```sh
 cd deploy
 docker compose pull

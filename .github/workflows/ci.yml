@@ -3,21 +3,48 @@ name: CI and container
 on:
   push:
     branches: [master, dev]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: ${{ github.ref_type != 'tag' && 1 || 0 }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: pip
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/master; then
+            echo '::error::Release tags must point to a commit on master.'
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          backend_version = tomllib.loads(Path("backend/pyproject.toml").read_text())["project"]["version"]
+          frontend_version = json.loads(Path("frontend/package.json").read_text())["version"]
+          if tag != f"v{backend_version}" or tag != f"v{frontend_version}":
+              raise SystemExit(
+                  f"{tag} must match the backend ({backend_version}) and frontend ({frontend_version}) versions"
+              )
+          PY
       - run: pip install -e './backend[dev]'
       - run: pytest backend/tests
       - run: ruff check backend
@@ -46,6 +73,9 @@ jobs:
     needs: test
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v5
       - uses: docker/login-action@v3
@@ -57,9 +87,11 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/rostam
+          flavor: latest=false
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/master' }}
             type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
+            type=ref,event=tag
             type=sha
       - uses: docker/build-push-action@v6
         with:
