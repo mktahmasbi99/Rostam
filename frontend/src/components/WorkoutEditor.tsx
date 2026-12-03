@@ -233,7 +233,7 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
       </>}
     </div>
     <DialogControlsContext.Provider value={readOnly}>
-    {picker && <ExercisePicker day={today} today={today} presentIds={[]} onClose={() => setPicker(false)} onChoose={(exercise) => void chooseExercise(exercise)} />}
+    {picker && <ExercisePicker day={today} today={today} presentIds={[]} rotationPresentIds={workout?.exercises.map((entry) => entry.exercise.id) ?? []} workoutId={id} onClose={() => setPicker(false)} onChoose={(exercise) => void chooseExercise(exercise)} />}
     {details && workout && <WorkoutDetailsForm workout={workout} day={today} today={today} timezone={timezone} onClose={() => setDetails(false)} onSave={async (payload) => { updateWorkout(await api.updateWorkout(id, payload)); setDetails(false); onChanged(); }} />}
     {editingTime && workout && <WorkoutTimeForm workout={workout} timezone={timezone} onClose={() => setEditingTime(false)} onSave={async (payload) => { updateWorkout(await api.updateWorkout(id, payload)); setEditingTime(false); onChanged(); }} />}
     </DialogControlsContext.Provider>

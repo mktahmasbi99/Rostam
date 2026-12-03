@@ -99,6 +99,8 @@ export const api = {
   archiveRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/archive`, { method: "POST" }),
   restoreRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/restore`, { method: "POST" }),
   setRotationMembers: (id: number, exerciseIds: number[]) => request<Rotation>(`/api/rotations/${id}/members`, json("PUT", { exerciseIds })),
+  skipRotationMember: (rotationId: number, exerciseId: number, payload: { day: string; days: number; workoutId?: number }) =>
+    request<Rotation>(`/api/rotations/${rotationId}/members/${exerciseId}/skip`, json("POST", payload)),
   activateRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/activate`, json("POST", {})),
   rotationRecommendations: (days: number) => request<RotationRecommendation[]>(`/api/rotation-recommendations?days=${days}`),
   deactivateRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/deactivate`, { method: "POST" }),

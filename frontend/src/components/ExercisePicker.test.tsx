@@ -97,6 +97,14 @@ describe("ExercisePicker", () => {
     expect(screen.getByText("Up next")).toBeInTheDocument();
   });
 
+  it("explains when every rotation member is ineligible", async () => {
+    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, members: [
+      { exercise, lastDoneDate: null, daysSinceLastDone: null, paused: true },
+    ] }]);
+    render(<ExercisePicker day="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText("No exercise is up next")).toBeInTheDocument();
+  });
+
   it("keeps the library and its measurement filters as the default view", async () => {
     const user = userEvent.setup();
     render(<ExercisePicker day="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);

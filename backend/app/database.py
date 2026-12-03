@@ -78,7 +78,7 @@ SEED_EXERCISES = (
 
 BACKUP_APP_ID = "rostam"
 BACKUP_FORMAT_VERSION = 1
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 MUSCLE_GROUPS = (
     ("abs", "Abs"),
     ("back", "Back"),
@@ -757,6 +757,7 @@ class RostamDatabase:
                         enrolled_date TEXT,
                         enroll_sequence INTEGER,
                         auto_order INTEGER NOT NULL DEFAULT 0,
+                        skipped_until TEXT,
                         PRIMARY KEY (rotation_id, exercise_id)
                     );
                     """
@@ -793,6 +794,7 @@ class RostamDatabase:
                     "enroll_sequence" if "enroll_sequence" in member_columns else "NULL"
                 )
                 auto_order = "auto_order" if "auto_order" in member_columns else "0"
+                skipped_until = "skipped_until" if "skipped_until" in member_columns else "NULL"
                 connection.executescript(
                     f"""
                     DROP TABLE IF EXISTS rotation_members_new;
@@ -804,13 +806,14 @@ class RostamDatabase:
                         enrolled_date TEXT,
                         enroll_sequence INTEGER,
                         auto_order INTEGER NOT NULL DEFAULT 0,
+                        skipped_until TEXT,
                         UNIQUE (rotation_id, position)
                     );
                     INSERT INTO rotation_members_new(
                         rotation_id, exercise_id, position, enrolled_date,
-                        enroll_sequence, auto_order
+                        enroll_sequence, auto_order, skipped_until
                     ) SELECT rotation_id, exercise_id, position, {enrolled_date},
-                        {enroll_sequence}, {auto_order} FROM rotation_members ORDER BY rotation_id, position;
+                        {enroll_sequence}, {auto_order}, {skipped_until} FROM rotation_members ORDER BY rotation_id, position;
                     DROP TABLE rotation_members;
                     ALTER TABLE rotation_members_new RENAME TO rotation_members;
                     CREATE INDEX idx_rotation_members_exercise
@@ -910,6 +913,15 @@ class RostamDatabase:
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (19)")
                 connection.commit()
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 20"
+            ).fetchone():
+                member_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(rotation_members)")
+                }
+                if "skipped_until" not in member_columns:
+                    connection.execute("ALTER TABLE rotation_members ADD COLUMN skipped_until TEXT")
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (20)")
             connection.execute(
                 """
                 INSERT OR IGNORE INTO backup_metadata(
@@ -3566,6 +3578,17 @@ class RostamDatabase:
                     "position": position,
                     "lastDoneDate": last,
                     "daysSinceLastDone": (day - date.fromisoformat(last)).days if last else None,
+                    **(
+                        {
+                            "skippedUntil": connection.execute(
+                                "SELECT CASE WHEN skipped_until > ? THEN skipped_until END FROM rotation_members "
+                                "WHERE rotation_id = ? AND exercise_id = ?",
+                                (day_text, row["id"], exercise_id),
+                            ).fetchone()[0]
+                        }
+                        if day == self.today()
+                        else {}
+                    ),
                     "paused": bool(exercise["recommendation_paused_forever"])
                     or bool(
                         exercise["recommendation_paused_until"]
@@ -3581,6 +3604,19 @@ class RostamDatabase:
             "archivedAt": row["archived_at"],
             "members": members,
         }
+
+    @staticmethod
+    def _rank_rotation_members(members: list[dict]) -> list[dict]:
+        members.sort(
+            key=lambda member: (
+                member["lastDoneDate"] is not None,
+                member["lastDoneDate"] or "",
+                member["exercise"]["name"].casefold(),
+            )
+        )
+        for position, member in enumerate(members):
+            member["position"] = position
+        return members
 
     def rotations(self, status: str = "active", day_value: str | None = None) -> list[dict]:
         if status not in {"active", "archived", "all"}:
@@ -3600,15 +3636,7 @@ class RostamDatabase:
                 rotation_id = row["id"]
                 rotation = self._rotation_row(connection, rotation_id)
                 item = self._serialize_rotation(connection, rotation, day.isoformat())
-                item["members"].sort(
-                    key=lambda member: (
-                        member["lastDoneDate"] is not None,
-                        member["lastDoneDate"] or "",
-                        member["exercise"]["name"].casefold(),
-                    )
-                )
-                for position, member in enumerate(item["members"]):
-                    member["position"] = position
+                item["members"] = self._rank_rotation_members(item["members"])
                 result.append(item)
             return result
 
@@ -3756,6 +3784,83 @@ class RostamDatabase:
                 connection.execute("UPDATE rotations SET active = 0 WHERE id = ?", (rotation_id,))
                 connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
+
+    def skip_rotation_member(
+        self,
+        rotation_id: int,
+        exercise_id: int,
+        day_value: str,
+        days: int,
+        workout_id: int | None = None,
+    ) -> dict:
+        day = self._parse_day(day_value)
+        if day != self.today():
+            raise DomainError("Exercises can only be skipped from today.")
+        if days < 1:
+            raise DomainError("Skip days must be a positive whole number.")
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if day != self.today():
+                raise DomainError("Exercises can only be skipped from today.")
+            try:
+                skipped_until = (day + timedelta(days=days)).isoformat()
+            except OverflowError as exc:
+                raise DomainError("Skip duration is too large.") from exc
+            rotation = self._rotation_row(connection, rotation_id)
+            if not rotation["active"]:
+                raise DomainError("This rotation is no longer active.")
+            if workout_id is not None:
+                workout = connection.execute(
+                    "SELECT started_at, ended_at FROM workouts WHERE id = ?", (workout_id,)
+                ).fetchone()
+                if (
+                    workout is None
+                    or workout["ended_at"] is not None
+                    or datetime.fromisoformat(workout["started_at"])
+                    .astimezone(self.settings.timezone)
+                    .date()
+                    != day
+                ):
+                    raise DomainError("The selected workout is no longer active today.")
+                present = {
+                    row["exercise_id"]
+                    for row in connection.execute(
+                        "SELECT exercise_id FROM workout_exercises WHERE workout_id = ?",
+                        (workout_id,),
+                    )
+                }
+            else:
+                present = set()
+            present.update(
+                row["exercise_id"]
+                for row in connection.execute(
+                    "SELECT exercise_id FROM day_exercises WHERE entry_date = ?", (day_value,)
+                )
+            )
+            members = self._serialize_rotation(connection, rotation, day_value)["members"]
+            members = self._rank_rotation_members(members)
+            current_next = next(
+                (
+                    member
+                    for member in members
+                    if not member["paused"]
+                    and member["exercise"]["id"] not in present
+                    and not (member["skippedUntil"] and member["skippedUntil"] > day_value)
+                ),
+                None,
+            )
+            if current_next is None or current_next["exercise"]["id"] != exercise_id:
+                raise WorkoutSetConflict("Up next changed. Refresh and confirm the new choice.")
+            connection.execute(
+                "UPDATE rotation_members SET skipped_until = ? WHERE rotation_id = ? AND exercise_id = ?",
+                (skipped_until, rotation_id, exercise_id),
+            )
+            connection.commit()
+            result = self._serialize_rotation(
+                connection, self._rotation_row(connection, rotation_id), day_value
+            )
+            result["members"] = self._rank_rotation_members(result["members"])
+            return result
 
     def create_backup(self, category: str) -> dict:
         """Take a consistent online snapshot; never copy a WAL database on disk."""

@@ -4,7 +4,7 @@ from datetime import date
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 MeasurementType = Literal["repetitions", "duration", "timed_repetitions"]
 ResistanceKind = Literal["bodyweight", "external"]
@@ -175,6 +175,14 @@ class RotationName(BaseModel):
 
 class RotationMembers(BaseModel):
     exerciseIds: list[int]
+
+
+class RotationSkip(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    day: str
+    days: StrictInt = Field(ge=1)
+    workoutId: int | None = None
 
 
 class RotationActivation(BaseModel):

@@ -1,6 +1,7 @@
 import { ChevronDown, Pause, Plus, Search, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../lib/api";
+import { getServerReachability, subscribeServerReachability } from "../lib/connectivity";
 import { exerciseMuscleLabel } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { compareLastDone, rankRotationMembers } from "../lib/recommendationOrder";
@@ -14,6 +15,8 @@ interface Props {
   day: string;
   today?: string;
   presentIds: number[];
+  rotationPresentIds?: number[];
+  workoutId?: number;
   onChoose: (exercise: Exercise) => void;
   onClose: () => void;
 }
@@ -51,7 +54,7 @@ function exerciseRecommendationRuns(recommendations: ExerciseRecommendations): R
   }, []);
 }
 
-export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Props) {
+export function ExercisePicker({ day, today, presentIds, rotationPresentIds = [], workoutId, onChoose, onClose }: Props) {
   const [view, setView] = useState<View>("library");
   const [rotation, setRotation] = useState<Rotation | null>(null);
   const [loadingRotation, setLoadingRotation] = useState(true);
@@ -74,6 +77,10 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
   const [creating, setCreating] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [skipTarget, setSkipTarget] = useState<number | null>(null);
+  const [skipDays, setSkipDays] = useState("1");
+  const [savingSkip, setSavingSkip] = useState(false);
+  const reachability = useSyncExternalStore(subscribeServerReachability, getServerReachability, getServerReachability);
   const exerciseSearchController = useRef<AbortController | null>(null);
   const dismissedPauseMenu = useRef(false);
   const restoringPreference = useRef(false);
@@ -160,6 +167,28 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
     }
   }
 
+  async function skip(member: Rotation["members"][number]) {
+    const days = Number(skipDays);
+    if (!Number.isSafeInteger(days) || days < 1) { setError("Enter a positive whole number of days."); return; }
+    setSavingSkip(true); setError("");
+    try {
+      setRotation(await api.skipRotationMember(rotation!.id, member.exercise.id, {
+        day, days, ...(workoutId === undefined ? {} : { workoutId }),
+      }));
+      setSkipTarget(null);
+      const eligible = new Date(`${day}T00:00:00Z`);
+      eligible.setUTCDate(eligible.getUTCDate() + days);
+      setNotice(`${member.exercise.name} will be eligible again ${eligible.toISOString().slice(0, 10)}.`);
+    } catch (caught) {
+      if (caught instanceof Error && caught.message.startsWith("Up next changed")) {
+        setSkipTarget(null);
+        const refreshed = await api.rotations("active", day).catch(() => []);
+        setRotation(refreshed.find((item) => item.active) ?? null);
+        setNotice("Up next changed. Review the updated rotation and confirm your choice.");
+      } else setError(caught instanceof Error ? caught.message : "Could not skip this exercise.");
+    } finally { setSavingSkip(false); }
+  }
+
   function recommendationResult(item: RecommendationItem) {
     const alreadyAdded = presentIds.includes(item.exercise.id);
     return <article className="exercise-result-row" key={item.exercise.id}>
@@ -202,20 +231,24 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
         setOpenPauseId(null);
         if ((event.target as HTMLElement).closest(".exercise-result")) dismissedPauseMenu.current = true;
       }}>
-        {recommendationMode === "rotation" && rotation && <section className="recommendation-group rotation-recommendations"><h3>{rotation.name}</h3>{(() => {
+      {recommendationMode === "rotation" && rotation && <section className="recommendation-group rotation-recommendations"><h3>{rotation.name}</h3>{(() => {
           const orderedRows = rankRotationMembers(rotation.members);
-          const upNextId = orderedRows.find((member) => !member.paused && !presentIds.includes(member.exercise.id))?.exercise.id;
+          const canSkip = day === today && reachability === "reachable";
+          const upNextId = orderedRows.find((member) => !member.paused && !presentIds.includes(member.exercise.id) && !rotationPresentIds.includes(member.exercise.id) &&
+            !(canSkip && member.skippedUntil && member.skippedUntil > day))?.exercise.id;
           const normalizedQuery = rotationQuery.trim().toLocaleLowerCase();
           const visibleRows = orderedRows.filter((member) =>
             `${member.exercise.name} ${exerciseMuscleLabel(member.exercise)}`.toLocaleLowerCase().includes(normalizedQuery),
           );
-          return visibleRows.length ? visibleRows.map((member) => {
+          return <>{!upNextId && <p className="empty-copy">No exercise is up next</p>}{visibleRows.length ? visibleRows.map((member) => {
             const added = presentIds.includes(member.exercise.id);
             const upNext = member.exercise.id === upNextId;
+            const skipped = canSkip && member.skippedUntil && member.skippedUntil > day;
             return <div key={member.exercise.id}>
-              <button className={`exercise-result rotation-result ${upNext ? "due" : ""} ${member.paused ? "muted" : ""}`} disabled={added || member.paused} onClick={() => choose(member.exercise)}><ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} /><span><strong>{member.exercise.name}</strong><small>{elapsed(member.daysSinceLastDone, "Last done")}{member.paused ? " · Paused" : ""}</small>{upNext && <em className="rotation-badge">Up next</em>}{added && <small>Already added</small>}</span></button>
+              <button className={`exercise-result rotation-result ${upNext ? "due" : ""} ${member.paused ? "muted" : ""}`} disabled={added || member.paused} onClick={() => choose(member.exercise)}><ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} /><span><strong>{member.exercise.name}</strong><small>{elapsed(member.daysSinceLastDone, "Last done")}{member.paused ? " · Paused" : ""}{skipped ? ` · Eligible again ${member.skippedUntil}` : ""}</small>{upNext && <em className="rotation-badge">Up next</em>}{added && <small>Already added</small>}</span></button>
+              {upNext && canSkip && <div className="rotation-skip-control">{skipTarget === member.exercise.id ? <form onSubmit={(event) => { event.preventDefault(); void skip(member); }}><label>Skip for days<input aria-label="Skip for days" type="number" min="1" step="1" required value={skipDays} onChange={(event) => setSkipDays(event.target.value)} /></label><button className="primary" disabled={savingSkip}>{savingSkip ? "Saving…" : "Save skip"}</button><button type="button" disabled={savingSkip} onClick={() => setSkipTarget(null)}>Cancel</button></form> : <button type="button" className="secondary" onClick={() => { setSkipDays("1"); setSkipTarget(member.exercise.id); }}>Skip for days</button>}</div>}
             </div>;
-          }) : <p className="empty-copy">No exercises match your search.</p>;
+          }) : upNextId ? <p className="empty-copy">No exercises match your search.</p> : null}</>;
         })()}</section>}
         {recommendationMode === "exercise"
           ? exerciseRuns.map((run, index) => <section className="recommendation-group" key={`${run.label}-${index}`}><h3>{run.label}</h3>{run.items.map(recommendationResult)}</section>)

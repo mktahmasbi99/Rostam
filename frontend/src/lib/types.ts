@@ -74,6 +74,7 @@ export interface RotationMember {
   lastDoneDate: string | null;
   daysSinceLastDone: number | null;
   paused?: boolean;
+  skippedUntil?: string | null;
 }
 export interface RotationRecommendation { exercise: Exercise; date: string; }
 export interface Rotation {

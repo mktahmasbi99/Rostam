@@ -44,6 +44,7 @@ from .schemas import (
     RotationActivation,
     RotationMembers,
     RotationName,
+    RotationSkip,
     SetWrite,
     SupplementIntakeWrite,
     SupplementRatingWrite,
@@ -620,6 +621,13 @@ def restore_rotation(rotation_id: int) -> dict:
 @app.put("/api/rotations/{rotation_id}/members")
 def set_rotation_members(rotation_id: int, payload: RotationMembers) -> dict:
     return database.set_rotation_members(rotation_id, payload.exerciseIds)
+
+
+@app.post("/api/rotations/{rotation_id}/members/{exercise_id}/skip")
+def skip_rotation_member(rotation_id: int, exercise_id: int, payload: RotationSkip) -> dict:
+    return database.skip_rotation_member(
+        rotation_id, exercise_id, payload.day, payload.days, payload.workoutId
+    )
 
 
 @app.post("/api/rotations/{rotation_id}/activate")

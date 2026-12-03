@@ -18,6 +18,7 @@ from app.database import (
     SCHEMA_VERSION,
     DomainError,
     RostamDatabase,
+    WorkoutSetConflict,
     parse_weight_grams,
 )
 from app.schemas import SetWrite, WorkoutWrite
@@ -1140,6 +1141,60 @@ def test_rotations_rank_never_tried_then_last_done_and_name(database):
         ]["name"]
         == "Band pull-aparts"
     )
+
+
+def test_rotation_skip_expires_and_isolated_to_retained_membership(database, monkeypatch):
+    today = date(2026, 10, 31)
+    monkeypatch.setattr(
+        database,
+        "now_local",
+        lambda: datetime.combine(today, datetime.min.time(), database.settings.timezone),
+    )
+    first, second = [item["id"] for item in database.list_exercises("active", "", None)[:2]]
+    rotation = database.create_rotation("Skip scope")
+    database.set_rotation_members(rotation["id"], [first, second])
+    database.activate_rotation(rotation["id"])
+
+    skipped = database.skip_rotation_member(rotation["id"], first, today.isoformat(), 2)
+    assert skipped["members"][0]["skippedUntil"] == "2026-11-02"
+    assert skipped["members"][0]["exercise"]["id"] == first
+    assert database.set_rotation_members(rotation["id"], [second, first])["members"]
+    assert database.rotations()[0]["members"][0]["skippedUntil"] == "2026-11-02"
+
+    second_rotation = database.create_rotation("Other")
+    database.set_rotation_members(second_rotation["id"], [first])
+    assert database.rotations("all")[1]["members"][0]["skippedUntil"] is None
+    monkeypatch.setattr(
+        database,
+        "now_local",
+        lambda: datetime.combine(
+            date(2026, 11, 2), datetime.min.time(), database.settings.timezone
+        ),
+    )
+    assert database.rotations()[0]["members"][0]["skippedUntil"] is None
+    assert (
+        database.skip_rotation_member(rotation["id"], first, "2026-11-02", 1)["members"][0][
+            "skippedUntil"
+        ]
+        == "2026-11-03"
+    )
+
+
+def test_rotation_skip_rejects_non_up_next_or_historical_day(database, monkeypatch):
+    today = database.today()
+    first, second = [item["id"] for item in database.list_exercises("active", "", None)[:2]]
+    rotation = database.create_rotation("Skip validation")
+    database.set_rotation_members(rotation["id"], [first, second])
+    database.activate_rotation(rotation["id"])
+    with pytest.raises(DomainError, match="today"):
+        database.skip_rotation_member(
+            rotation["id"], first, (today - timedelta(days=1)).isoformat(), 1
+        )
+    with pytest.raises(DomainError, match="positive"):
+        database.skip_rotation_member(rotation["id"], first, today.isoformat(), 0)
+    database.add_day_exercise(today.isoformat(), first)
+    with pytest.raises(WorkoutSetConflict, match="Up next changed"):
+        database.skip_rotation_member(rotation["id"], first, today.isoformat(), 1)
 
 
 def test_fifteen_training_days_return_first_exercise_on_day_sixteen(database, monkeypatch):

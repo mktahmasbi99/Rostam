@@ -121,3 +121,56 @@ liveTest("a selected exercise survives refresh and is removed using its trash bu
   await expect(page.getByText("No activity recorded")).toBeVisible();
   expect((await (await request.get(`${liveApi}/api/days/${yesterday}`)).json()).sections[0].sets).toHaveLength(2);
 });
+
+liveTest("skip promotes Up next in daily and workout pickers while skipped exercises stay selectable", async ({ page, request, liveApi }) => {
+  const exercises = await (await request.get(`${liveApi}/api/exercises`)).json();
+  const members = exercises.filter((item) => item.measurementType === "repetitions").slice(0, 3);
+  const rotation = await (await request.post(`${liveApi}/api/rotations`, { data: { name: "Skip flow" } })).json();
+  await request.put(`${liveApi}/api/rotations/${rotation.id}/members`, { data: { exerciseIds: members.map((item) => item.id) } });
+  await request.post(`${liveApi}/api/rotations/${rotation.id}/activate`, { data: {} });
+  const { today } = await (await request.get(`${liveApi}/api/config`)).json();
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}` }) });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Add to day", exact: true }).click();
+  await page.getByRole("menuitem", { name: /Add exercise/ }).click();
+  const picker = page.getByRole("dialog").last();
+  await picker.getByRole("button", { name: "Skip for days", exact: true }).click();
+  await picker.getByRole("spinbutton", { name: "Skip for days" }).fill("2");
+  await picker.getByRole("button", { name: "Save skip", exact: true }).click();
+  await expect(picker.getByText(/Eligible again/).first()).toBeVisible();
+  let ordered;
+  await expect.poll(async () => {
+    ordered = await (await request.get(`${liveApi}/api/rotations?day=${today}`)).json();
+    return ordered[0].members.some((member) => member.skippedUntil);
+  }).toBe(true);
+  const skippedId = ordered[0].members.find((member) => member.skippedUntil).exercise.id;
+  const skippedName = members.find((item) => item.id === skippedId).name;
+  const skippedRow = picker.locator(".rotation-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${skippedName}$`) }) });
+  await expect(skippedRow).toContainText("Eligible again");
+  await expect(skippedRow).toBeEnabled();
+  await skippedRow.click();
+  await expect.poll(async () => {
+    const data = await (await request.get(`${liveApi}/api/days/${today}`)).json();
+    return data.sections.some((section) => section.exercise.name === skippedName);
+  }).toBe(true);
+
+  await page.getByRole("button", { name: "Add to day", exact: true }).click();
+  await page.getByRole("menuitem", { name: /Start workout/ }).click();
+  await expect(page.getByText("Workout in progress", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Add exercise", exact: true }).click();
+  const workoutPicker = page.getByRole("dialog").last();
+  const currentNext = workoutPicker.locator(".rotation-result.due");
+  await expect(currentNext).toHaveCount(1);
+  const alreadyNextName = (await currentNext.locator("strong").textContent()).trim();
+  await currentNext.click();
+  await expect(page.getByRole("button", { name: "Add exercise", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Add exercise", exact: true }).click();
+  const reopened = page.getByRole("dialog").last();
+  const existingRow = reopened.locator(".rotation-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${alreadyNextName}$`) }) });
+  await expect(existingRow).toBeEnabled();
+  await existingRow.click();
+  await expect(page.getByLabel("Reps", { exact: true })).toBeVisible();
+});

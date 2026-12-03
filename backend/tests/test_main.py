@@ -66,6 +66,29 @@ def test_rotation_endpoints_manage_members_and_activate(database, monkeypatch):
     assert client.delete(f"/api/rotations/{rotation_id}").status_code == 204
 
 
+def test_rotation_skip_endpoint_validates_and_rejects_stale_client(database, monkeypatch):
+    monkeypatch.setattr(main, "database", database)
+    client = TestClient(main.app)
+    ids = [item["id"] for item in database.list_exercises("active", "", None)[:2]]
+    rotation = client.post("/api/rotations", json={"name": "Skip"}).json()
+    client.put(f"/api/rotations/{rotation['id']}/members", json={"exerciseIds": ids})
+    client.post(f"/api/rotations/{rotation['id']}/activate", json={})
+    payload = {"day": database.today().isoformat(), "days": 1}
+    url = f"/api/rotations/{rotation['id']}/members/{ids[0]}/skip"
+
+    assert client.post(url, json={**payload, "days": 0}).status_code == 422
+    assert client.post(url, json={**payload, "days": 1.5}).status_code == 422
+    saved = client.post(url, json=payload)
+    assert saved.status_code == 200
+    skipped = next(
+        member for member in saved.json()["members"] if member["exercise"]["id"] == ids[0]
+    )
+    assert skipped["skippedUntil"] == (database.today() + timedelta(days=1)).isoformat()
+    stale = client.post(url, json=payload)
+    assert stale.status_code == 409
+    assert "confirm the new choice" in stale.json()["detail"]
+
+
 def test_rotation_archive_endpoints(database, monkeypatch):
     monkeypatch.setattr(main, "database", database)
     client = TestClient(main.app)
