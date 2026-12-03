@@ -203,16 +203,30 @@ class ActivityFinish(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     startedAt: str
-    endedAt: str
+    endedAt: str | None = None
+    durationSeconds: int | None = Field(default=None, gt=0, strict=True)
     note: str = Field(default="", max_length=20000)
+
+    @model_validator(mode="after")
+    def validate_end(self):
+        if (self.endedAt is None) == (self.durationSeconds is None):
+            raise ValueError("Provide either endedAt or durationSeconds.")
+        return self
 
 
 class ActivityUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     startedAt: str
-    endedAt: str
+    endedAt: str | None = None
+    durationSeconds: int | None = Field(default=None, gt=0, strict=True)
     note: str = Field(default="", max_length=20000)
+
+    @model_validator(mode="after")
+    def validate_end(self):
+        if (self.endedAt is None) == (self.durationSeconds is None):
+            raise ValueError("Provide either endedAt or durationSeconds.")
+        return self
 
 
 class ActivityNoteUpdate(BaseModel):

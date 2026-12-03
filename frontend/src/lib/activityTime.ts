@@ -12,5 +12,5 @@ export function activityTime(date: string, time: string) {
 }
 
 export function activityTimeOnly(value: string) {
-  return value.slice(11, 16);
+  return value.slice(0, 19).replace(" ", "T");
 }

@@ -211,6 +211,7 @@ export interface ActivityEntry {
   startedAt: string; endedAt: string | null; durationSeconds: number | null;
   note: string; createdAt: string;
 }
+export interface ActivityReminder { cutoffDate: string; entries: ActivityEntry[]; }
 
 export interface DailyNote { date: string; body: string; createdAt: string; updatedAt: string; }
 export interface DailyNotePage { items: DailyNote[]; nextBeforeDate: string | null; }

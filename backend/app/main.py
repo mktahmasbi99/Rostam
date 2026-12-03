@@ -345,6 +345,11 @@ def activity_note_groups() -> list[dict]:
     return database.activity_note_groups()
 
 
+@app.get("/api/activity-reminder")
+def activity_reminder() -> dict:
+    return database.activity_reminder()
+
+
 @app.post("/api/activities/{activity_id}/entries", status_code=201)
 def start_activity_entry(activity_id: int, payload: ActivityStart) -> dict:
     return database.start_activity_entry(activity_id, payload.startedAt)
@@ -353,14 +358,14 @@ def start_activity_entry(activity_id: int, payload: ActivityStart) -> dict:
 @app.patch("/api/activity-entries/{entry_id}")
 def finish_activity_entry(entry_id: int, payload: ActivityFinish) -> dict:
     return database.finish_activity_entry(
-        entry_id, payload.startedAt, payload.endedAt, payload.note
+        entry_id, payload.startedAt, payload.endedAt, payload.note, payload.durationSeconds
     )
 
 
 @app.put("/api/activity-entries/{entry_id}")
 def update_activity_entry(entry_id: int, payload: ActivityUpdate) -> dict:
     return database.update_activity_entry(
-        entry_id, payload.startedAt, payload.endedAt, payload.note
+        entry_id, payload.startedAt, payload.endedAt, payload.note, payload.durationSeconds
     )
 
 

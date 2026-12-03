@@ -1302,3 +1302,34 @@ def test_activity_elapsed_duration_across_clock_changes(database, start, end, se
     result = database.finish_activity_entry(entry["id"], start, end, "")
     assert result["durationSeconds"] == seconds
     assert database.day(result["date"])["activities"][0]["durationSeconds"] == seconds
+
+
+def test_activity_duration_and_reminder_cutoff(database, monkeypatch):
+    from datetime import datetime
+
+    first_activity = database.create_activity("Swim")
+    second_activity = database.create_activity("Walk")
+    first = database.start_activity_entry(first_activity["id"], "2026-09-17T23:58:50")
+    later = database.start_activity_entry(second_activity["id"], "2026-09-17T23:59:30")
+    finished = database.finish_activity_entry(
+        first["id"], "2026-09-17T23:58:50", None, "", duration_seconds=330
+    )
+    assert finished["durationSeconds"] == 330
+    assert finished["endedAt"].endswith("00:04:20+02:00")
+
+    monkeypatch.setattr(
+        database, "now_local", lambda: datetime.fromisoformat("2026-09-17T23:58:59+02:00")
+    )
+    assert database.activity_reminder()["cutoffDate"] == "2026-09-16"
+    assert database.activity_reminder()["entries"] == []
+    monkeypatch.setattr(
+        database, "now_local", lambda: datetime.fromisoformat("2026-09-17T23:59:00+02:00")
+    )
+    assert database.activity_reminder()["cutoffDate"] == "2026-09-17"
+    assert database.activity_reminder()["entries"] == []
+    monkeypatch.setattr(
+        database, "now_local", lambda: datetime.fromisoformat("2026-09-18T00:01:00+02:00")
+    )
+    assert [entry["id"] for entry in database.activity_reminder()["entries"]] == [later["id"]]
+    database.finish_activity_entry(later["id"], later["startedAt"], "2026-09-18T00:02:00+02:00", "")
+    assert database.activity_reminder()["entries"] == []

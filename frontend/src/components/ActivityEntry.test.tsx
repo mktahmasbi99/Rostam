@@ -128,25 +128,37 @@ describe("ActivityEntryCard", () => {
 
     expect(screen.getByRole("heading", { name: "Finish BJJ – No Gi" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Activity note")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start time" })).toHaveTextContent("17:45");
+    expect(screen.getByLabelText("Start time")).toHaveValue("2020-10-19T17:45");
     expect(screen.getByRole("button", { name: "End time" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Discard" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Start time" }));
-    const startHour = screen.getByRole("spinbutton", { name: "Hour" });
-    await user.click(startHour);
-    await user.keyboard("{ArrowUp}");
-    await user.click(screen.getByRole("button", { name: "Set time" }));
+    await user.clear(screen.getByLabelText("Start time"));
+    await user.type(screen.getByLabelText("Start time"), "2026-10-19T18:45:00");
     await user.click(screen.getByRole("button", { name: "Save session" }));
     await waitFor(() => expect(api.finishActivity).toHaveBeenCalled());
-    expect(api.finishActivity).toHaveBeenCalledWith(entry.id, "2026-10-19T18:45", expect.stringMatching(/^2026-10-19T\d{2}:\d{2}$/), entry.note);
+    expect(api.finishActivity).toHaveBeenCalledWith(entry.id, { startedAt: "2026-10-19T18:45", endedAt: expect.any(String), note: entry.note });
+  });
+
+  it("saves a duration of five minutes and thirty seconds", async () => {
+    const user = userEvent.setup();
+    const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
+    vi.mocked(api.finishActivity).mockResolvedValue(entry);
+    render(<ActivityEntryCard entry={activeEntry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
+    await user.click(screen.getByRole("button", { name: "Duration" }));
+    await user.clear(screen.getByLabelText("Duration (M:SS)"));
+    await user.type(screen.getByLabelText("Duration (M:SS)"), "5:30");
+    await user.click(screen.getByRole("button", { name: "Save session" }));
+    await waitFor(() => expect(api.finishActivity).toHaveBeenCalledWith(entry.id, {
+      startedAt: "2020-10-19T17:45:00", durationSeconds: 330, note: entry.note,
+    }));
   });
 
   it("leaves the activity running when stopping is cancelled", async () => {
     const user = userEvent.setup();
     const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
     render(<ActivityEntryCard entry={activeEntry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
-    expect(document.querySelector(".activity-entry-time")).toHaveTextContent("17:45 – In progress");
+    expect(document.querySelector(".activity-entry-time")).toHaveTextContent("17:45:00 – In progress");
     await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
 
@@ -158,11 +170,11 @@ describe("ActivityEntryCard", () => {
   it("opens the time editor from the displayed session time", async () => {
     const user = userEvent.setup();
     render(<ActivityEntryCard entry={entry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" })).toHaveTextContent("17:45–18:45");
+    expect(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" })).toHaveTextContent("17:45:00–18:45:00");
     await user.click(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" }));
 
     expect(screen.getByRole("heading", { name: "Edit BJJ – No Gi" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start time" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Start time")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "End time" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Activity note")).not.toBeInTheDocument();
   });

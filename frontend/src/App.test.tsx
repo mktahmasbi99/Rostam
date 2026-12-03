@@ -12,6 +12,7 @@ vi.mock("./lib/api", () => ({
     calendar: vi.fn(),
     exercises: vi.fn(),
     activities: vi.fn(),
+    activityReminder: vi.fn(),
     updateActivityDefinition: vi.fn(),
     rotations: vi.fn(),
     backups: vi.fn(),
@@ -25,6 +26,7 @@ describe("Rostam shell", () => {
     vi.mocked(api.calendar).mockResolvedValue({ month: "2026-09", activeDates: ["2026-09-13"] });
     vi.mocked(api.exercises).mockResolvedValue([]);
     vi.mocked(api.activities).mockResolvedValue([]);
+    vi.mocked(api.activityReminder).mockResolvedValue({ cutoffDate: "2026-09-12", entries: [] });
     vi.mocked(api.rotations).mockResolvedValue([]);
     vi.mocked(api.backups).mockResolvedValue([]);
   });

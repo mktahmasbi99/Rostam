@@ -2851,13 +2851,6 @@ class RostamDatabase:
 
     def start_activity_entry(self, activity_id: int, started_at: str) -> dict:
         start = self._activity_time(started_at)
-        local_start = start.astimezone(self.settings.timezone)
-        if (
-            local_start.second
-            or local_start.microsecond
-            or (local_start.hour, local_start.minute) > (23, 58)
-        ):
-            raise DomainError("Start time must be a minute between 00:00 and 23:58.")
         now = self._utc_now()
         with self.connect() as connection:
             activity = connection.execute(
@@ -2881,9 +2874,19 @@ class RostamDatabase:
             return self._serialize_activity_entry(row)
 
     def finish_activity_entry(
-        self, entry_id: int, started_at: str, ended_at: str, note: str
+        self,
+        entry_id: int,
+        started_at: str,
+        ended_at: str | None,
+        note: str,
+        duration_seconds: int | None = None,
     ) -> dict:
-        start, end = self._activity_time(started_at), self._activity_time(ended_at)
+        start = self._activity_time(started_at)
+        end = (
+            self._activity_time(ended_at)
+            if ended_at is not None
+            else start + timedelta(seconds=duration_seconds or 0)
+        )
         self._validate_activity_range(start, end)
         with self.connect() as connection:
             row = connection.execute(
@@ -2922,9 +2925,19 @@ class RostamDatabase:
             connection.commit()
 
     def update_activity_entry(
-        self, entry_id: int, started_at: str, ended_at: str, note: str
+        self,
+        entry_id: int,
+        started_at: str,
+        ended_at: str | None,
+        note: str,
+        duration_seconds: int | None = None,
     ) -> dict:
-        start, end = self._activity_time(started_at), self._activity_time(ended_at)
+        start = self._activity_time(started_at)
+        end = (
+            self._activity_time(ended_at)
+            if ended_at is not None
+            else start + timedelta(seconds=duration_seconds or 0)
+        )
         self._validate_activity_range(start, end)
         with self.connect() as connection:
             row = connection.execute(
@@ -2954,21 +2967,30 @@ class RostamDatabase:
             return self._serialize_activity_entry(row)
 
     def _validate_activity_range(self, start: datetime, end: datetime) -> None:
-        local_start = start.astimezone(self.settings.timezone)
-        local_end = end.astimezone(self.settings.timezone)
-        if (
-            local_start.second
-            or local_start.microsecond
-            or local_end.second
-            or local_end.microsecond
-        ):
-            raise DomainError("Activity times must be set to the minute.")
-        if (local_start.hour, local_start.minute) > (23, 58):
-            raise DomainError("Start time must be no later than 23:58.")
-        if local_start.date() != local_end.date():
-            raise DomainError("Activity start and end must be on the same day.")
-        if end - start < timedelta(minutes=1):
-            raise DomainError("End time must be at least one minute after start time.")
+        if end - start < timedelta(seconds=1):
+            raise DomainError("End time must be at least one second after start time.")
+
+    def activity_reminder(self) -> dict:
+        now = self.now_local()
+        at_cutoff = (now.hour, now.minute) >= (23, 59)
+        cutoff_date = now.date() if at_cutoff else now.date() - timedelta(days=1)
+        cutoff = (
+            now.astimezone(UTC)
+            if at_cutoff
+            else datetime.combine(
+                cutoff_date, time(23, 59, 59, 999999), self.settings.timezone
+            ).astimezone(UTC)
+        )
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id
+                WHERE x.ended_at IS NULL AND x.started_at <= ? ORDER BY x.started_at, x.id""",
+                (cutoff.isoformat(timespec="microseconds"),),
+            ).fetchall()
+        return {
+            "cutoffDate": cutoff_date.isoformat(),
+            "entries": [self._serialize_activity_entry(row) for row in rows],
+        }
 
     def _ensure_activity_interval_available(
         self,
@@ -2996,7 +3018,7 @@ class RostamDatabase:
                     raise DomainError(
                         f"A {activity_name} session is already running. Stop it before starting another."
                     )
-                candidate_end = max(now, start + timedelta(minutes=1))
+                candidate_end = max(now, start + timedelta(seconds=1))
                 if start < other_end and other_start < candidate_end:
                     raise DomainError(
                         f"That start time overlaps another {activity_name} session. Choose a different time."

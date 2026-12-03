@@ -404,13 +404,10 @@ def test_timed_activity_entries_allow_repeats_and_keep_notes_in_order(database, 
         ).status_code
         == 200
     )
-    assert (
-        client.post(
-            f"/api/activities/{activity['id']}/entries",
-            json={"startedAt": "2026-09-17T23:59:00+02:00"},
-        ).status_code
-        == 400
-    )
+    third = client.post(
+        f"/api/activities/{activity['id']}/entries",
+        json={"startedAt": "2026-09-17T23:59:00+02:00"},
+    ).json()
 
     assert first["endedAt"] is None
     note_saved = client.put(
@@ -422,6 +419,7 @@ def test_timed_activity_entries_allow_repeats_and_keep_notes_in_order(database, 
     assert [entry["id"] for entry in client.get("/api/days/2026-09-17").json()["activities"]] == [
         first["id"],
         second["id"],
+        third["id"],
     ]
     assert client.get("/api/days/2026-09-17").json()["activities"][1]["note"] == (
         "Warm up and guard passing"
@@ -472,7 +470,7 @@ def test_timed_activity_entries_allow_repeats_and_keep_notes_in_order(database, 
     )
 
     day = client.get("/api/days/2026-09-17").json()
-    assert [entry["id"] for entry in day["activities"]] == [first["id"], second["id"]]
+    assert [entry["id"] for entry in day["activities"]] == [first["id"], second["id"], third["id"]]
     note_page = client.get("/api/activity-notes?limit=1").json()
     assert [entry["note"] for entry in note_page["items"]] == ["Arm drags"]
     older_notes = client.get(

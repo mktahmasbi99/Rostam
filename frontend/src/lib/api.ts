@@ -1,4 +1,4 @@
-import type { Workout, WorkoutSummary, WorkoutPayload, ExerciseSet, Activity, ActivityEntry, ActivityNoteGroup, ActivityNotePage, Backup, BackupSettings, BodyMeasurement, BodyMeasurementPage, BodyMeasurementPayload, Config, DailyNotePage, DailyPhoto, DayData, Exercise, ExerciseCreatePayload, ExerciseHistoryPage, ExerciseRecommendations, ExerciseUpdatePayload, MeasurementTrends, PhotoPage, Profile, ProfilePayload, RestoreResult, Rotation, RotationRecommendation, SetPayload } from "./types";
+import type { Workout, WorkoutSummary, WorkoutPayload, ExerciseSet, Activity, ActivityEntry, ActivityReminder, ActivityNoteGroup, ActivityNotePage, Backup, BackupSettings, BodyMeasurement, BodyMeasurementPage, BodyMeasurementPayload, Config, DailyNotePage, DailyPhoto, DayData, Exercise, ExerciseCreatePayload, ExerciseHistoryPage, ExerciseRecommendations, ExerciseUpdatePayload, MeasurementTrends, PhotoPage, Profile, ProfilePayload, RestoreResult, Rotation, RotationRecommendation, SetPayload } from "./types";
 import { trackWrite } from "./restartSafety";
 import type { SupplementHistory, SupplementIntakePayload, SupplementPayload, SupplementProduct, SupplementStockPayload } from "./types";
 import { getServerReachability, reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError } from "./connectivity";
@@ -133,14 +133,15 @@ export const api = {
   removeDayExercise: (day: string, exerciseId: number) =>
     request<void>(`/api/days/${day}/exercises/${exerciseId}`, { method: "DELETE" }),
   activities: (status: "active" | "archived" = "active") => request<Activity[]>(`/api/activities?status=${status}`),
+  activityReminder: () => request<ActivityReminder>("/api/activity-reminder"),
   createActivity: (name: string) => request<Activity>("/api/activities", json("POST", { name })),
   updateActivityDefinition: (id: number, name: string) => request<Activity>(`/api/activities/${id}`, json("PATCH", { name })),
   archiveActivity: (id: number) => request<Activity>(`/api/activities/${id}/archive`, { method: "POST" }),
   restoreActivity: (id: number) => request<Activity>(`/api/activities/${id}/restore`, { method: "POST" }),
   deleteActivityDefinition: (id: number, confirmation: string) => request<void>(`/api/activities/${id}`, json("DELETE", { confirmation })),
   startActivity: (id: number, startedAt: string) => request<ActivityEntry>(`/api/activities/${id}/entries`, json("POST", { startedAt })),
-  finishActivity: (id: number, startedAt: string, endedAt: string, note: string) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PATCH", { startedAt, endedAt, note })),
-  updateActivity: (id: number, startedAt: string, endedAt: string, note: string) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PUT", { startedAt, endedAt, note })),
+  finishActivity: (id: number, payload: { startedAt: string; endedAt?: string; durationSeconds?: number; note: string }) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PATCH", payload)),
+  updateActivity: (id: number, payload: { startedAt: string; endedAt?: string; durationSeconds?: number; note: string }) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PUT", payload)),
   updateActivityNote: (id: number, note: string) => request<ActivityEntry>(`/api/activity-entries/${id}/note`, json("PUT", { note })),
   deleteActivity: (id: number) => request<void>(`/api/activity-entries/${id}`, { method: "DELETE" }),
   activityNotes: (options: { beforeStartedAt?: string; beforeId?: number; limit?: number; activityId?: number } = {}) => {

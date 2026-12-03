@@ -1,4 +1,4 @@
-import { Activity, Dumbbell, Images, ListChecks, NotebookPen, RotateCw, Ruler, Settings } from "lucide-react";
+import { Activity, Dumbbell, Images, ListChecks, NotebookPen, RotateCw, Ruler, Settings, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { DayPage } from "./components/DayPage";
 import { DeferredBoundary } from "./components/DeferredBoundary";
@@ -20,7 +20,7 @@ import { usePwaInstall } from "./hooks/usePwaInstall";
 import { api } from "./lib/api";
 import { getRestartSnapshot } from "./lib/restartSafety";
 import { getOfflineCopy, getOfflineRecord, readOfflineCopy, subscribeOfflineCopy, validateOfflineGeneration } from "./lib/offlineLedger";
-import type { Config } from "./lib/types";
+import type { ActivityReminder, Config } from "./lib/types";
 import { workoutLocalTime } from "./lib/workoutTime";
 import { artwork } from "./artwork";
 import { getServerReachability, getWriteOutcomeUncertain, reportServerReachability, subscribeServerReachability } from "./lib/connectivity";
@@ -54,6 +54,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("today");
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [liveConfig, setConfig] = useState<Config | null>(null);
+  const [activityReminder, setActivityReminder] = useState<ActivityReminder | null>(null);
   const [selectedDay, setSelectedDay] = useState("");
   const [error, setError] = useState("");
   const [themePreference, setThemePreference] = useState<ThemePreference>(readThemePreference);
@@ -97,6 +98,7 @@ export default function App() {
       const next = await api.config();
       if (revision !== latestConfig.current) return;
       reportServerReachability("reachable");
+      void api.activityReminder().then(setActivityReminder).catch(() => setActivityReminder(null));
       setConfig((current) => {
         const { dirty, pendingWrites } = getRestartSnapshot();
         if (!selectedDay || (selectedDay === current?.today && !dirty.length && !pendingWrites)) setSelectedDay(next.today);
@@ -112,6 +114,7 @@ export default function App() {
       }
     } catch (caught) {
       if (revision !== latestConfig.current) return;
+      setActivityReminder(null);
       setError(caught instanceof Error ? caught.message : "Could not reach Rostam.");
     }
   }, [selectedDay]);
@@ -124,14 +127,15 @@ export default function App() {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const refresh = () => void loadConfig();
-    const disconnect = () => { ++latestConfig.current; reportServerReachability("disconnected"); };
+    const disconnect = () => { ++latestConfig.current; setActivityReminder(null); reportServerReachability("disconnected"); };
     window.addEventListener("focus", refresh);
     window.addEventListener("online", refresh);
     window.addEventListener("offline", disconnect);
     window.addEventListener("rostam-check-connection", refresh);
+    window.addEventListener("rostam-activity-change", refresh);
     document.addEventListener("visibilitychange", refresh);
     const timer = window.setInterval(refresh, 30000);
-    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("online", refresh); window.removeEventListener("offline", disconnect); window.removeEventListener("rostam-check-connection", refresh); document.removeEventListener("visibilitychange", refresh); window.clearInterval(timer); };
+    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("online", refresh); window.removeEventListener("offline", disconnect); window.removeEventListener("rostam-check-connection", refresh); window.removeEventListener("rostam-activity-change", refresh); document.removeEventListener("visibilitychange", refresh); window.clearInterval(timer); };
   }, [loadConfig]);
 
   const offlineControls = <div className="offline-workout-controls">
@@ -155,6 +159,8 @@ export default function App() {
     setTab("today");
     setCalendarOpen(false);
   };
+  let reminderDismissed = false;
+  try { reminderDismissed = Boolean(activityReminder && window.localStorage.getItem("rostam-activity-reminder-dismissed") === activityReminder.cutoffDate); } catch { /* Storage can be unavailable in private browsing. */ }
 
   const changeThemePreference = (preference: ThemePreference) => {
     saveThemePreference(preference);
@@ -170,6 +176,7 @@ export default function App() {
       {error || reachability === "disconnected" ? <><p className="error">{error || "Could not reach Rostam. Check the server connection and retry."}</p><button onClick={() => void loadConfig()}>Retry</button></> : <p>Loading your ledger…</p>}
       {offlineControls}
     </> : <>
+    {activityReminder?.entries.length && !reminderDismissed && !viewingOffline && <aside className="connection-banner activity-reminder" role="status"><span>Still running at 11:59 p.m. on {activityReminder.cutoffDate}: {activityReminder.entries.map((entry, index) => <span key={entry.id}>{index > 0 ? ", " : ""}<button className="activity-reminder-link" onClick={() => { try { window.sessionStorage.setItem("rostam-reminder-entry", String(entry.id)); } catch { /* Scroll targeting is optional when storage is unavailable. */ } setSelectedDay(entry.date); setTab("today"); document.getElementById(`activity-entry-${entry.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }); }} title={`Open ${entry.activityName}`}>{entry.activityName}</button></span>)}</span><button aria-label="Dismiss activity reminder" onClick={() => { try { window.localStorage.setItem("rostam-activity-reminder-dismissed", activityReminder.cutoffDate); } catch { /* The reminder still dismisses for this app session. */ } setActivityReminder(null); }}><X /></button></aside>}
     {offlineControls}
     <div className="brand"><button className="brand-home" aria-label="Go to Today" title="Go to Today" onClick={goToToday}><Logo className="app-logo brand-logo" sizes="44px" /></button></div>
     <fieldset className="app-content-controls" disabled={dialogControlsDisabled}>
