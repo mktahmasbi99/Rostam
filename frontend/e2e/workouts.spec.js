@@ -129,30 +129,31 @@ test("backfilled workout preserves the live workout and supports confirmed remov
   expect((await (await request.get(`${origin}/api/workouts`)).json()).items.map((item) => item.id)).toEqual([live.id]);
 });
 
-test("a lost save response retries the same operation without creating another set", async ({ page, request }) => {
+test("an interrupted online save stays locked until reload reconciles the server", async ({ page, request }) => {
   await page.goto(origin);
   await page.getByRole("button", { name: "Add to day" }).click();
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
   await addExercise(page, "Push-ups");
-  const attempts = [];
+  let attempts = 0;
   await page.route("**/api/workouts/*/exercises/*/sets", async (route) => {
-    attempts.push(route.request().postDataJSON());
+    attempts += 1;
     const response = await route.fetch();
-    if (attempts.length === 1) return route.abort("connectionfailed");
+    if (attempts === 1) return route.abort("connectionfailed");
     return route.fulfill({ response });
   });
   await page.getByLabel("Reps", { exact: true }).fill("17");
   await page.getByRole("checkbox", { name: "Save set" }).click();
-  await expect(page.getByText("Pending workout sets (1)", { exact: true })).toHaveCount(1);
+  await expect(page.locator(".workout-exercise-tools[role=alert]")).toContainText("A save result is uncertain.");
   await expect.poll(async () => (await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(1);
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByRole("button", { name: "Reload to reconcile" })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: /In progress .*Resume/ }).click();
   await expect(page.getByLabel("17 reps", { exact: true })).toBeVisible();
-  await expect.poll(() => attempts.length).toBe(2);
-  expect(attempts[1]).toEqual(attempts[0]);
+  expect(attempts).toBe(1);
   expect((await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(1);
 });
 
-test("a failed local save leaves the set form intact", async ({ page, request }) => {
+test("new workout sets go directly to the server without using the local pending store", async ({ page, request }) => {
   await page.goto(origin);
   await page.getByRole("button", { name: "Add to day" }).click();
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
@@ -160,14 +161,22 @@ test("a failed local save leaves the set form intact", async ({ page, request })
   await page.evaluate(() => {
     const add = IDBObjectStore.prototype.add;
     IDBObjectStore.prototype.add = function (...args) {
-      if (this.name === "pendingSets") throw new DOMException("Test disk quota failure", "QuotaExceededError");
+      if (this.name === "pendingSets") throw new Error("New sets must not enter the pending store.");
       return add.apply(this, args);
     };
   });
   await page.getByLabel("Reps", { exact: true }).fill("17");
   await page.getByRole("checkbox", { name: "Save set" }).click();
-  await expect(page.getByRole("alert")).toContainText("Could not save this set on this device.");
-  await expect(page.getByLabel("Reps", { exact: true })).toHaveValue("17");
+  await expect(page.getByLabel("17 reps", { exact: true })).toBeVisible();
   await expect(page.getByText("Saved on this device · Pending sync")).toHaveCount(0);
-  expect((await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(0);
+  expect((await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(1);
+  expect(await page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open("rostam-workout");
+    open.onsuccess = () => {
+      const read = open.result.transaction("pendingSets").objectStore("pendingSets").getAll();
+      read.onsuccess = () => { open.result.close(); resolve(read.result); };
+      read.onerror = () => reject(read.error);
+    };
+    open.onerror = () => reject(open.error);
+  }))).toHaveLength(0);
 });

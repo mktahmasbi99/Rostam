@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, Check, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../lib/api";
 import { getServerReachability, getWriteOutcomeUncertain, subscribeServerReachability } from "../lib/connectivity";
-import { cacheActiveWorkout, getOfflineWorkout, savePendingSet, subscribeOfflineWorkout, supportsOfflineWorkout, syncWorkoutSets } from "../lib/offlineWorkout";
+import { getOfflineWorkout, subscribeOfflineWorkout } from "../lib/offlineWorkout";
 import { DialogControlsContext } from "./dialogContext";
 import { PendingWorkoutSets } from "./PendingWorkoutSets";
 import { getRestartSnapshot } from "../lib/restartSafety";
@@ -90,8 +90,6 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
   const { pending } = useSyncExternalStore(subscribeOfflineWorkout, getOfflineWorkout, getOfflineWorkout);
   const offline = reachability !== "reachable";
   const readOnly = browseOnly || offline || uncertain;
-  const queueGeneration = supportsOfflineWorkout ? workout?.ledgerGeneration : undefined;
-  const canQueue = Boolean(!browseOnly && queueGeneration && !uncertain && (!offline || !workout?.endedAt));
   const setOperations = pending.filter((set) => set.workoutId === id && set.ledgerGeneration === workout?.ledgerGeneration);
   const loadVersion = useRef(0);
   const [clockNow, setClockNow] = useState(0);
@@ -122,13 +120,12 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
         return;
       }
       setWorkout(next);
-      if (!browseOnly && getServerReachability() === "reachable" && next.ledgerGeneration && !next.endedAt) void cacheActiveWorkout(next, timezone).catch(() => {});
     } catch (caught) {
       if (!background && version === loadVersion.current) setError(caught instanceof Error ? caught.message : "Could not load workout.");
     } finally {
       if (version === loadVersion.current) setLoading(false);
     }
-  }, [browseOnly, id, timezone]);
+  }, [id]);
   useEffect(() => { if (!initialWorkout) void load(); }, [load, initialWorkout]);
   useEffect(() => {
     const refresh = () => {
@@ -172,7 +169,6 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
     }
     await mutate(async () => {
       const next = await api.addWorkoutExercise(id, exercise.id);
-      if (!browseOnly && getServerReachability() === "reachable" && next.ledgerGeneration && !next.endedAt) await cacheActiveWorkout(next, timezone).catch(() => {});
       setWorkout(next); setPicker(false);
       const member = next.exercises.find((item) => item.exercise.id === exercise.id)!;
       setDraft({ entryId: member.id }); setDraftKey((value) => value + 1);
@@ -181,7 +177,6 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
   }
   function updateWorkout(next: Workout) {
     setWorkout(next);
-    if (!browseOnly && getServerReachability() === "reachable" && next.ledgerGeneration && !next.endedAt) void cacheActiveWorkout(next, timezone).catch(() => {});
   }
   async function move(index: number, direction: number) {
     if (!workout) return;
@@ -198,7 +193,7 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
           <button className="secondary" onClick={() => window.location.reload()}>Reload to reconcile</button>
         </div>}
         {offline && !uncertain && <div className="workout-exercise-tools">
-          <p role="status">{canQueue ? "Offline · You can log sets in this workout." : "Offline · Workout changes are paused."}</p>
+          <p role="status">Offline · Workout access and changes are paused.</p>
           <button className="secondary" onClick={() => window.dispatchEvent(new Event("rostam-check-connection"))}>Check connection</button>
         </div>}
         <PendingWorkoutSets sets={setOperations.filter((operation) =>
@@ -217,30 +212,24 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
           </DialogControlsContext.Provider>
           <SetTable exercise={entry.exercise} editable>
             {entry.sets.map((set, setIndex) => draft?.existing?.id === set.id ? null : <div key={set.id} className="workout-numbered-set">{set.date !== workoutLocalTime(workout.startedAt, timezone).slice(0, 10) && <time className="workout-set-day">{set.date}</time>}<span className="workout-set-number" aria-label={`Set ${setIndex + 1}`}>{setIndex + 1}</span><SetRow exercise={entry.exercise} set={set} index={setIndex} onEdit={readOnly ? undefined : () => guardDraft(() => { setDraft({ entryId: entry.id, existing: set }); setDraftKey((value) => value + 1); })} onDelete={readOnly ? undefined : async () => { await api.deleteSet(set.id); await refreshSets(); }} /></div>)}
-            {draft?.entryId === entry.id && <fieldset className="dialog-content-controls" disabled={readOnly && (Boolean(draft.existing) || !canQueue)}>
+            {draft?.entryId === entry.id && <fieldset className="dialog-content-controls" disabled={readOnly}>
               <SetForm key={`${entry.id}-${draftKey}`} workout={{ id, entryId: entry.id, startedAt: workout.startedAt, endedAt: workout.endedAt, timezone }}
                 exercise={entry.exercise} day={workoutLocalTime(workout.startedAt, timezone).slice(0, 10)} existing={draft.existing}
-                offline={offline} prefillVersion={entry.sets.length} saveWorkoutSet={queueGeneration ? async (payload) => {
-                  await savePendingSet({ ledgerGeneration: queueGeneration, workoutId: id, workoutName: workout.name,
-                    entryId: entry.id, exerciseName: entry.exercise.name, payload, timezone });
-                  if (getServerReachability() === "reachable") {
-                    void syncWorkoutSets().then(() => { void load(true); onChanged(); }).catch(() => {});
-                  }
-                } : undefined}
+                offline={offline} prefillVersion={entry.sets.length}
                 onSaved={() => {
                   const editing = Boolean(draft.existing);
                   setDraft(editing ? null : { entryId: entry.id });
                   setDraftKey((value) => value + 1);
-                  if (editing || !queueGeneration) void refreshSets();
+                  void refreshSets();
                 }}
                 onCancel={() => setDraft(null)} onDelete={draft.existing ? async () => { await api.deleteSet(draft.existing!.id); setDraft(null); await refreshSets(); } : undefined} />
             </fieldset>}
-            {draft?.entryId !== entry.id && <button className="add-set" disabled={busy || (readOnly && !canQueue) || Boolean(entry.exercise.archivedAt)} onClick={() => guardDraft(() => { setDraft({ entryId: entry.id }); setDraftKey((value) => value + 1); })}><Plus />Add set</button>}
+            {draft?.entryId !== entry.id && <button className="add-set" disabled={busy || readOnly || Boolean(entry.exercise.archivedAt)} onClick={() => guardDraft(() => { setDraft({ entryId: entry.id }); setDraftKey((value) => value + 1); })}><Plus />Add set</button>}
           </SetTable>
           {entry.exercise.archivedAt && <p className="muted">Restore this exercise in the library to add sets.</p>}
         </section>)}</div>
         {!workout.exercises.length && <div className="empty-state"><h3>Your workout starts here</h3><p>Add an exercise, log your sets, then move to the next exercise.</p></div>}
-        <div className="workout-actions"><button disabled={busy || readOnly} onClick={() => guardDraft(() => { setDraft(null); setPicker(true); })}><Plus />Add exercise</button>{!workout.endedAt && <button className="primary" disabled={busy || readOnly || !workout.setCount || setOperations.some((set) => !set.error)} onClick={() => guardDraft(() => mutate(async () => { setDraft(null); setWorkout(await api.finishWorkout(id)); void cacheActiveWorkout(null, timezone).catch(() => {}); }))}><Check />Finish workout</button>}<button className="workout-delete" disabled={busy || readOnly} onClick={() => setConfirmation({ title: workout.setCount ? "Delete workout?" : "Discard empty workout?", message: workout.setCount ? "This permanently deletes the workout and all its saved sets." : "This workout has no saved sets.", action: () => mutate(async () => { await api.deleteWorkout(id, true); if (!workout.endedAt) void cacheActiveWorkout(null, timezone).catch(() => {}); onClose(); }) })}><Trash2 />{workout.setCount ? "Delete workout" : "Discard workout"}</button></div>
+        <div className="workout-actions"><button disabled={busy || readOnly} onClick={() => guardDraft(() => { setDraft(null); setPicker(true); })}><Plus />Add exercise</button>{!workout.endedAt && <button className="primary" disabled={busy || readOnly || !workout.setCount || setOperations.some((set) => !set.error)} onClick={() => guardDraft(() => mutate(async () => { setDraft(null); setWorkout(await api.finishWorkout(id)); }))}><Check />Finish workout</button>}<button className="workout-delete" disabled={busy || readOnly} onClick={() => setConfirmation({ title: workout.setCount ? "Delete workout?" : "Discard empty workout?", message: workout.setCount ? "This permanently deletes the workout and all its saved sets." : "This workout has no saved sets.", action: () => mutate(async () => { await api.deleteWorkout(id, true); onClose(); }) })}><Trash2 />{workout.setCount ? "Delete workout" : "Discard workout"}</button></div>
       </>}
     </div>
     <DialogControlsContext.Provider value={readOnly}>

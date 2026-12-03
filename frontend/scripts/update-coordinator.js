@@ -1,5 +1,4 @@
 const ROSTAM_BUILD_ID = "__ROSTAM_BUILD_ID__";
-self.rostamOfflineAssetCache = `rostam-offline-assets-${ROSTAM_BUILD_ID}`;
 const PREPARE_TIMEOUT_MS = 5000;
 let activeTransaction = null;
 
@@ -78,6 +77,13 @@ self.addEventListener("message", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     await self.clients.claim();
+    await Promise.all([
+      caches.keys().then((names) => Promise.all(names.filter((name) => name.startsWith("rostam-offline-assets-")).map((name) => caches.delete(name)))),
+      new Promise((resolve) => {
+        const request = indexedDB.deleteDatabase("rostam-offline-ledger");
+        request.onsuccess = request.onerror = request.onblocked = () => resolve();
+      }),
+    ]);
     const clients = await rostamClients();
     for (const client of clients) client.postMessage({ type: "ROSTAM_COMMIT_RESTART", transactionId: activeTransaction, buildId: ROSTAM_BUILD_ID });
   })());

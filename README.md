@@ -53,29 +53,24 @@ Keep the existing private network boundary when configuring HTTPS.
 - **iPhone / iPad:** Open the address in Safari, choose **Share → Add to Home
   Screen**, keep **Open as Web App** enabled if shown, and tap **Add**.
 
-The home-screen icon launches Rostam in a standalone window. Open it online
-first so the production service worker can cache the app. In **Settings →
-Offline browsing**, select **Download for offline use** and wait for **Ready
-offline**. The copy includes historical records and photos and is read-only
-when the server is unavailable. Use **Refresh offline copy** after recording
-new entries or updating Rostam. Each device needs its own download.
+The home-screen icon launches Rostam in a standalone window. The app shell can
+open without a connection, but the ledger requires the server. If Rostam starts
+disconnected, use **Retry** after reconnecting. If a connection drops during a
+session, ledger access and saves pause; open form drafts remain on screen while
+you reconnect and choose **Check connection**. Vite development mode does not
+register the service worker.
 
-To log sets offline, start a workout
-and add its exercises online. If you lose the connection, use **Resume workout
-offline** to log sets for the exercises already in that workout. Vite
-development mode does not register the service worker.
-
-**Saved on this device · Pending sync** means the set is stored on the device
-and survives an ordinary restart. Open Rostam when the server is reachable
-to sync pending sets. Other browsers see them after the server accepts them.
-Keep the app’s website data until your sets have synced. Start and finish
-workouts, manage exercises, and edit or delete synced entries while online.
+Workout sets saved offline by an earlier Rostam version remain on that device.
+After reconnecting, Rostam submits them using their original operation IDs so
+an interrupted response cannot create a duplicate. Server-rejected sets stay
+in **Pending workout sets** with the reason for review. Keep the app’s website
+data until pending sets have synced or been manually recovered.
 
 To verify a deployment, check that `/manifest.webmanifest`, its icons, and
 `/sw.js` return successfully over HTTPS. Install and launch from the home screen
-on each target device. Log a workout set while offline, restart the device,
-and reopen the app while still offline. Reconnect and check that the logged
-set appears once in both the app and a separate browser.
+on each target device. Confirm that a disconnected launch offers Retry, that
+reconnection loads the ledger, and that sets created online appear in a
+separate browser.
 
 ## Verify
 

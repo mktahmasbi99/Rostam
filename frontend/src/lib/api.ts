@@ -1,8 +1,7 @@
 import type { Workout, WorkoutSummary, WorkoutPayload, ExerciseSet, Activity, ActivityEntry, ActivityReminder, ActivityNoteGroup, ActivityNotePage, Backup, BackupSettings, BodyMeasurement, BodyMeasurementPage, BodyMeasurementPayload, Config, DailyNotePage, DailyPhoto, DayData, Exercise, ExerciseCreatePayload, ExerciseHistoryPage, ExerciseRecommendations, ExerciseUpdatePayload, MeasurementTrends, PhotoPage, Profile, ProfilePayload, RestoreResult, Rotation, RotationRecommendation, SetPayload } from "./types";
 import { trackWrite } from "./restartSafety";
 import type { SupplementHistory, SupplementIntakePayload, SupplementPayload, SupplementProduct, SupplementStockPayload } from "./types";
-import { getServerReachability, reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError } from "./connectivity";
-import { readOfflineApi } from "./offlineReads";
+import { reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError } from "./connectivity";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -11,12 +10,6 @@ export class ApiError extends Error {
 async function request<T>(path: string, init?: RequestInit, options: { clearDraftOnSuccess?: boolean; retryableWrite?: boolean } = {}): Promise<T> {
   const isWrite = Boolean(init?.method && !["GET", "HEAD"].includes(init.method.toUpperCase()));
   if (isWrite) requireReachableServer();
-  const canReadOffline = !isWrite && path !== "/api/config" && path !== "/api/workouts/active";
-  if (canReadOffline && getServerReachability() === "disconnected") {
-    const local = await readOfflineApi(path).catch(() => undefined);
-    init?.signal?.throwIfAborted();
-    if (local !== undefined) return local as T;
-  }
   const timeout = !isWrite ? AbortSignal.timeout(5000) : undefined;
   const signal = timeout && init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout ?? init?.signal;
   const operation = () => fetch(path, {
@@ -49,11 +42,6 @@ async function request<T>(path: string, init?: RequestInit, options: { clearDraf
       !(caught instanceof TypeError || caught instanceof ServerConnectionError || timeout?.aborted ||
         (!isWrite && caught instanceof SyntaxError))) throw caught;
     reportServerReachability("disconnected");
-    if (canReadOffline) {
-      const local = await readOfflineApi(path).catch(() => undefined);
-      init?.signal?.throwIfAborted();
-      if (local !== undefined) return local as T;
-    }
     if (isWrite && !options.retryableWrite) {
       reportUncertainWrite();
       throw new ServerConnectionError("Connection lost while saving. The change may have reached Rostam; reconnect and refresh the data before deciding whether to retry.");
