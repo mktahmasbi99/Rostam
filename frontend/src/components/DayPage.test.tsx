@@ -274,4 +274,47 @@ describe("DayPage exercise notes", () => {
     expect(screen.queryByText("Push-ups")).not.toBeInTheDocument();
     expect(screen.queryByText("Loading sets…")).not.toBeInTheDocument();
   });
+
+  it("keeps exercise cards mounted while refreshed data is pending", async () => {
+    const refresh = deferred<DayData>();
+    vi.mocked(api.day).mockResolvedValueOnce({ date: "2026-09-17", sections: [{ exercise, displayOrder: 1, total: 10, sets: [] }] }).mockReturnValueOnce(refresh.promise);
+    render(<DayPage day="2026-09-17" today="2026-09-17" onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+
+    const card = await screen.findByRole("heading", { name: "Push-ups" });
+    const cardElement = card.closest(".exercise-card");
+    await act(async () => { window.dispatchEvent(new Event("rostam-workout-refresh")); });
+
+    expect(screen.getByRole("heading", { name: "Push-ups" }).closest(".exercise-card")).toBe(cardElement);
+    expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
+    await act(async () => {
+      refresh.resolve({ date: "2026-09-17", sections: [{ exercise: { ...exercise, name: "Updated push-ups" }, displayOrder: 1, total: 15, sets: [] }] });
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("heading", { name: "Updated push-ups" })).toBeInTheDocument();
+  });
+
+  it("keeps an empty day visible during refresh and lets a failed refresh retry", async () => {
+    const refresh = deferred<DayData>();
+    const retry = deferred<DayData>();
+    vi.mocked(api.day).mockResolvedValueOnce({ date: "2026-09-17", sections: [] })
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(retry.promise);
+    const user = userEvent.setup();
+    render(<DayPage day="2026-09-17" today="2026-09-17" onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+
+    expect(await screen.findByText("No activity recorded")).toBeInTheDocument();
+    await act(async () => { window.dispatchEvent(new Event("rostam-workout-refresh")); });
+    expect(screen.getByText("No activity recorded")).toBeInTheDocument();
+    expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
+    await act(async () => { refresh.reject(new Error("Refresh failed")); await Promise.resolve(); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Refresh failed");
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => {
+      retry.resolve({ date: "2026-09-17", sections: [{ exercise, displayOrder: 1, total: 0, sets: [] }] });
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("heading", { name: "Push-ups" })).toBeInTheDocument();
+  });
 });

@@ -244,7 +244,7 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
 
       {loaded && <div className="day-journal-actions"><Suspense fallback={<span className="deferred-loading" role="status">Loading journal…</span>}><DailyJournal day={day} today={today} note={data.dailyNote ?? null} photoCount={data.photoCount ?? 0} onChanged={() => void load()} /></Suspense></div>}
 
-      <ReadState loading={loading} error={error} hasData={loaded} onRetry={() => void load()} loadingText="Loading sets…" />
+      <ReadState loading={loading && !loaded} error={error} hasData={loaded} onRetry={() => void load()} loadingText="Loading sets…" />
 
       {loaded && data.date === day && (day === today || Boolean(data.supplements?.length)) &&
         <Suspense fallback={null}><Supplements key={day} cards={data.supplements ?? []} day={day} today={today} timezone={timezone} onChanged={() => void load()} /></Suspense>}
@@ -253,7 +253,7 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
         <SupplementLibrary day={day} today={today} timezone={timezone} onClose={() => setSupplementLibraryOpen(false)} onChanged={() => void load()} />
       </Suspense>}
 
-      {loaded && !loading && !error && data.sections.length === 0 && !(data.activities?.length) && !(data.workouts?.length) && !data.supplements?.length && (!viewingOffline || (!data.dailyNote && !data.photoCount)) && <div className="empty-state"><picture><source type="image/webp" srcSet={artwork.logo.webp} sizes="76px" /><img className="app-logo empty-logo" src={artwork.logo.src} srcSet={artwork.logo.png} sizes="76px" alt="" /></picture><h2>{viewingOffline ? "No entries in this offline copy." : "No activity recorded"}</h2>{!viewingOffline && <p>Add an exercise, activity, or workout.</p>}</div>}
+      {loaded && !error && data.sections.length === 0 && !(data.activities?.length) && !(data.workouts?.length) && !data.supplements?.length && (!viewingOffline || (!data.dailyNote && !data.photoCount)) && <div className="empty-state"><picture><source type="image/webp" srcSet={artwork.logo.webp} sizes="76px" /><img className="app-logo empty-logo" src={artwork.logo.src} srcSet={artwork.logo.png} sizes="76px" alt="" /></picture><h2>{viewingOffline ? "No entries in this offline copy." : "No activity recorded"}</h2>{!viewingOffline && <p>Add an exercise, activity, or workout.</p>}</div>}
 
       {workoutError && <p className="error" role="alert">{workoutError}</p>}
       {data.activeWorkout && !data.workouts?.some((item) => item.id === data.activeWorkout?.id) && <button className="workout-resume-banner" onClick={() => setOpenedWorkout({ id: data.activeWorkout!.id, browseOnly: viewingOffline })}>{viewingOffline ? "View" : "Resume"} {data.activeWorkout.name} · workout in progress</button>}
