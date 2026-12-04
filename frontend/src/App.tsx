@@ -1,5 +1,5 @@
 import { Activity, Dumbbell, Images, ListChecks, NotebookPen, RotateCw, Ruler, Settings, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { DayPage } from "./components/DayPage";
 import { DeferredBoundary } from "./components/DeferredBoundary";
 import { Modal } from "./components/Modal";
@@ -47,6 +47,10 @@ function shiftDay(day: string, amount: number): string {
   return value.toISOString().slice(0, 10);
 }
 
+function checkConnection() {
+  window.dispatchEvent(new Event("rostam-check-connection"));
+}
+
 export default function App() {
   const [tab, setTab] = useState<Tab>("today");
   const [calendarOpen, setCalendarOpen] = useState(false);
@@ -62,7 +66,7 @@ export default function App() {
   const config = liveConfig;
   const viewingOffline = false;
   const [reviewPending, setReviewPending] = useState(false);
-  const latestConfig = useRef(0);
+  const previousConfig = useRef<Config | null>(null);
   const dialogControlsDisabled = reachability !== "reachable" || uncertainWrite;
 
   useLayoutEffect(() => {
@@ -74,51 +78,113 @@ export default function App() {
     return () => systemTheme.removeEventListener("change", apply);
   }, [themePreference]);
 
-  const loadConfig = useCallback(async () => {
-    const revision = ++latestConfig.current;
-    try {
-      const next = await api.config();
-      if (revision !== latestConfig.current) return;
-      reportServerReachability("reachable");
-      void api.activityReminder().then(setActivityReminder).catch(() => setActivityReminder(null));
-      setConfig((current) => {
-        const { dirty, pendingWrites } = getRestartSnapshot();
-        if (!selectedDay || (selectedDay === current?.today && !dirty.length && !pendingWrites)) setSelectedDay(next.today);
-        return next;
-      });
-      setError("");
-      if (next.ledgerGeneration) {
-        if (supportsOfflineWorkout && !getWriteOutcomeUncertain()) {
-          await syncWorkoutSets().catch(() => {});
-          await readOfflineWorkout().catch(() => {});
-        }
-        if (revision !== latestConfig.current) return;
-        window.dispatchEvent(new Event("rostam-workout-refresh"));
-      }
-    } catch (caught) {
-      if (revision !== latestConfig.current) return;
-      setActivityReminder(null);
-      setError(caught instanceof Error ? caught.message : "Could not reach Rostam.");
-    }
-  }, [selectedDay]);
+  useEffect(() => {
+    let timer: number | undefined;
+    let controller: AbortController | undefined;
+    let checking = false;
+    let lastReachability = getServerReachability();
 
-  useEffect(() => {
-    if (supportsOfflineWorkout) void readOfflineWorkout().catch(() => {});
-    if (!navigator.onLine) reportServerReachability("disconnected");
-    else void loadConfig();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    const refresh = () => void loadConfig();
-    const disconnect = () => { ++latestConfig.current; setActivityReminder(null); reportServerReachability("disconnected"); };
+    function schedule() {
+      window.clearTimeout(timer);
+      if (!checking && document.visibilityState === "visible") {
+        timer = window.setTimeout(refresh, getServerReachability() === "reachable" ? 30000 : 5000);
+      }
+    }
+
+    async function refreshWorkout(next: Config, signal: AbortSignal) {
+      if (next.ledgerGeneration && supportsOfflineWorkout && !getWriteOutcomeUncertain()) {
+        await syncWorkoutSets().catch(() => {});
+        await readOfflineWorkout().catch(() => {});
+      }
+      if (!signal.aborted) window.dispatchEvent(new Event("rostam-workout-refresh"));
+    }
+
+    async function loadConfig(replace = false) {
+      if (checking && !replace) return;
+      window.clearTimeout(timer);
+      controller?.abort();
+      const attempt = new AbortController();
+      controller = attempt;
+      checking = true;
+      const reconnecting = getServerReachability() === "disconnected";
+      try {
+        const next = await api.config(attempt.signal);
+        if (attempt.signal.aborted) return;
+        const previousToday = previousConfig.current?.today;
+        const { dirty, pendingWrites } = getRestartSnapshot();
+        previousConfig.current = next;
+        setSelectedDay((day) => !day || (day === previousToday && !dirty.length && !pendingWrites) ? next.today : day);
+        setConfig(next);
+        setError("");
+        void api.activityReminder(attempt.signal).then(
+          (reminder) => { if (!attempt.signal.aborted) setActivityReminder(reminder); },
+          () => { if (!attempt.signal.aborted) setActivityReminder(null); },
+        );
+        if (reconnecting || next.ledgerGeneration) void refreshWorkout(next, attempt.signal);
+      } catch (caught) {
+        if (attempt.signal.aborted) return;
+        setActivityReminder(null);
+        setError(caught instanceof Error ? caught.message : "Could not reach Rostam.");
+      } finally {
+        if (controller === attempt) {
+          checking = false;
+          schedule();
+        }
+      }
+    }
+
+    function refresh() {
+      if (document.visibilityState === "visible") void loadConfig();
+    }
+
+    function cancelCheck() {
+      controller?.abort();
+      controller = undefined;
+      checking = false;
+      window.clearTimeout(timer);
+    }
+
+    const retry = () => void loadConfig(true);
+    const reconnect = () => { if (document.visibilityState === "visible") retry(); };
+    const disconnect = () => {
+      cancelCheck();
+      setActivityReminder(null);
+      reportServerReachability("disconnected");
+      schedule();
+    };
+    const visibilityChanged = () => {
+      if (document.visibilityState === "visible") refresh();
+      else cancelCheck();
+    };
+    const restorePage = (event: PageTransitionEvent) => { if (event.persisted) refresh(); };
+    const unsubscribe = subscribeServerReachability(() => {
+      const next = getServerReachability();
+      if (next === lastReachability) return;
+      lastReachability = next;
+      schedule();
+    });
+
     window.addEventListener("focus", refresh);
-    window.addEventListener("online", refresh);
+    window.addEventListener("pageshow", restorePage);
+    window.addEventListener("online", reconnect);
     window.addEventListener("offline", disconnect);
-    window.addEventListener("rostam-check-connection", refresh);
+    window.addEventListener("rostam-check-connection", retry);
     window.addEventListener("rostam-activity-change", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    const timer = window.setInterval(refresh, 30000);
-    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("online", refresh); window.removeEventListener("offline", disconnect); window.removeEventListener("rostam-check-connection", refresh); window.removeEventListener("rostam-activity-change", refresh); document.removeEventListener("visibilitychange", refresh); window.clearInterval(timer); };
-  }, [loadConfig]);
+    document.addEventListener("visibilitychange", visibilityChanged);
+    if (supportsOfflineWorkout) void readOfflineWorkout().catch(() => {});
+    void loadConfig();
+    return () => {
+      cancelCheck();
+      unsubscribe();
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("pageshow", restorePage);
+      window.removeEventListener("online", reconnect);
+      window.removeEventListener("offline", disconnect);
+      window.removeEventListener("rostam-check-connection", retry);
+      window.removeEventListener("rostam-activity-change", refresh);
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
+  }, []);
 
   const offlineControls = <div className="offline-workout-controls">
     {pending.length > 0 &&
@@ -146,11 +212,11 @@ export default function App() {
 
   return <OfflineBrowsingContext.Provider value={false}><DialogControlsContext.Provider value={dialogControlsDisabled}><><Backdrop /><UpdateBanner />
     <Suspense fallback={<div role="status">Loading workout…</div>}>{workoutDialogs}</Suspense>
-    {config && (reachability !== "reachable" || uncertainWrite) && <div className="connection-banner" role="alert"><span>{uncertainWrite ? "A save result is uncertain. Rostam is locked until you reload and reconcile the server data." : "Rostam is disconnected. Ledger access and saves are paused."}</span>{reachability !== "reachable" && <button className="secondary" onClick={() => void loadConfig()}>Check connection</button>}{uncertainWrite && <button className="secondary" onClick={() => window.location.reload()}>Reload to reconcile</button>}</div>}
+    {config && (reachability !== "reachable" || uncertainWrite) && <div className="connection-banner" role="alert"><span>{uncertainWrite ? "A save result is uncertain. Rostam is locked until you reload and reconcile the server data." : "Rostam is disconnected. Ledger access and saves are paused."}</span>{reachability !== "reachable" && <button className="secondary" onClick={checkConnection}>Check connection</button>}{uncertainWrite && <button className="secondary" onClick={() => window.location.reload()}>Reload to reconcile</button>}</div>}
     <div data-rostam-app className={config ? "app-shell" : "startup"}>
     {!config ? <>
       <Logo className="app-logo startup-logo" sizes="112px" /><h1>Rostam</h1>
-      {error || reachability === "disconnected" ? <><p className="error">{error || "Could not reach Rostam. Check the server connection and retry."}</p><button onClick={() => void loadConfig()}>Retry</button></> : <p>Loading your ledger…</p>}
+      {error || reachability === "disconnected" ? <><p className="error">{error || "Could not reach Rostam. Check the server connection and retry."}</p><button onClick={checkConnection}>Retry</button></> : <p>Loading your ledger…</p>}
       {offlineControls}
     </> : <>
     {activityReminder?.entries?.length && !reminderDismissed && !viewingOffline && <aside className="connection-banner activity-reminder" role="status"><span>Still running at 11:59 p.m. on {activityReminder.cutoffDate}: {activityReminder.entries.map((entry, index) => <span key={entry.id}>{index > 0 ? ", " : ""}<button className="activity-reminder-link" onClick={() => { try { window.sessionStorage.setItem("rostam-reminder-entry", String(entry.id)); } catch { /* Scroll targeting is optional when storage is unavailable. */ } setSelectedDay(entry.date); setTab("today"); document.getElementById(`activity-entry-${entry.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }); }} title={`Open ${entry.activityName}`}>{entry.activityName}</button></span>)}</span><button aria-label="Dismiss activity reminder" onClick={() => { try { window.localStorage.setItem("rostam-activity-reminder-dismissed", activityReminder.cutoffDate); } catch { /* The reminder still dismisses for this app session. */ } setActivityReminder(null); }}><X /></button></aside>}

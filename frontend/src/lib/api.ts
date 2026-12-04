@@ -1,7 +1,7 @@
 import type { Workout, WorkoutSummary, WorkoutPayload, ExerciseSet, Activity, ActivityEntry, ActivityReminder, ActivityNoteGroup, ActivityNotePage, Backup, BackupSettings, BodyMeasurement, BodyMeasurementPage, BodyMeasurementPayload, Config, DailyNotePage, DailyPhoto, DayData, Exercise, ExerciseCreatePayload, ExerciseHistoryPage, ExerciseRecommendations, ExerciseUpdatePayload, MeasurementTrends, PhotoPage, Profile, ProfilePayload, RestoreResult, Rotation, RotationRecommendation, SetPayload } from "./types";
 import { trackWrite } from "./restartSafety";
 import type { SupplementHistory, SupplementIntakePayload, SupplementPayload, SupplementProduct, SupplementStockPayload } from "./types";
-import { reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError } from "./connectivity";
+import { getServerReachability, reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError, startReachabilityObservation } from "./connectivity";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -10,6 +10,8 @@ export class ApiError extends Error {
 async function request<T>(path: string, init?: RequestInit, options: { clearDraftOnSuccess?: boolean; retryableWrite?: boolean } = {}): Promise<T> {
   const isWrite = Boolean(init?.method && !["GET", "HEAD"].includes(init.method.toUpperCase()));
   if (isWrite) requireReachableServer();
+  const observation = startReachabilityObservation();
+  const isConfig = path === "/api/config";
   const timeout = !isWrite ? AbortSignal.timeout(5000) : undefined;
   const signal = timeout && init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout ?? init?.signal;
   const operation = () => fetch(path, {
@@ -30,18 +32,21 @@ async function request<T>(path: string, init?: RequestInit, options: { clearDraf
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const detail = typeof body.detail === "string" ? body.detail : body.detail?.[0]?.msg;
-      reportServerReachability("reachable");
+      signal?.throwIfAborted();
+      if (isConfig) reportServerReachability("disconnected", observation);
+      else if (getServerReachability() === "reachable") reportServerReachability("reachable", observation);
       throw new ApiError(detail || `Request failed (${response.status})`, response.status);
     }
     const data = response.status === 204 ? undefined : await response.json();
-    reportServerReachability("reachable");
+    signal?.throwIfAborted();
+    if (isConfig || getServerReachability() === "reachable") reportServerReachability("reachable", observation);
     return data as T;
   } catch (caught) {
     if (init?.signal?.aborted) throw caught;
     if (caught instanceof ApiError ||
       !(caught instanceof TypeError || caught instanceof ServerConnectionError || timeout?.aborted ||
         (!isWrite && caught instanceof SyntaxError))) throw caught;
-    reportServerReachability("disconnected");
+    reportServerReachability("disconnected", observation);
     if (isWrite && !options.retryableWrite) {
       reportUncertainWrite();
       throw new ServerConnectionError("Connection lost while saving. The change may have reached Rostam; reconnect and refresh the data before deciding whether to retry.");
@@ -104,7 +109,7 @@ export const api = {
   activateRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/activate`, json("POST", {})),
   rotationRecommendations: (days: number) => request<RotationRecommendation[]>(`/api/rotation-recommendations?days=${days}`),
   deactivateRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/deactivate`, { method: "POST" }),
-  config: () => request<Config>("/api/config"),
+  config: (signal?: AbortSignal) => request<Config>("/api/config", { signal }),
   profile: () => request<Profile>("/api/profile"),
   updateProfile: (payload: ProfilePayload) => request<Profile>("/api/profile", json("PUT", payload)),
   bodyMeasurements: (options: { beforeDate?: string; beforeId?: number; limit?: number } = {}) => {
@@ -123,7 +128,7 @@ export const api = {
   removeDayExercise: (day: string, exerciseId: number) =>
     request<void>(`/api/days/${day}/exercises/${exerciseId}`, { method: "DELETE" }),
   activities: (status: "active" | "archived" = "active") => request<Activity[]>(`/api/activities?status=${status}`),
-  activityReminder: () => request<ActivityReminder>("/api/activity-reminder"),
+  activityReminder: (signal?: AbortSignal) => request<ActivityReminder>("/api/activity-reminder", { signal }),
   createActivity: (name: string) => request<Activity>("/api/activities", json("POST", { name })),
   updateActivityDefinition: (id: number, name: string) => request<Activity>(`/api/activities/${id}`, json("PATCH", { name })),
   archiveActivity: (id: number) => request<Activity>(`/api/activities/${id}/archive`, { method: "POST" }),

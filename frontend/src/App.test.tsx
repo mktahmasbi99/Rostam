@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { api } from "./lib/api";
+import { reportServerReachability } from "./lib/connectivity";
 import { trackWrite } from "./lib/restartSafety";
 
 vi.mock("./lib/api", () => ({
@@ -18,6 +19,8 @@ vi.mock("./lib/api", () => ({
     backups: vi.fn(),
   },
 }));
+
+beforeEach(() => reportServerReachability("reachable"));
 
 describe("Rostam shell", () => {
   beforeEach(() => {
