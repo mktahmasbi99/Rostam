@@ -8,20 +8,15 @@ import { useOutsideClick } from "../lib/useOutsideClick";
 import { Modal } from "./Modal";
 import { ActivityNotePreview } from "./ActivityNotePreview";
 
-const localNow = (timezone: string) => {
+const localDateTime = (instant: Date, timezone: string) => {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-  }).formatToParts(new Date());
+  }).formatToParts(instant);
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}:${values.second}`;
 };
-const addWallSecond = (value: string) => {
-  const date = new Date(`${value.slice(0, 19)}Z`);
-  date.setUTCSeconds(date.getUTCSeconds() + 1);
-  return date.toISOString().slice(0, 19);
-};
-const suggestedEnd = (startedAt: string, timezone: string) => localNow(timezone) > activityTimeOnly(startedAt) ? localNow(timezone) : addWallSecond(startedAt);
+const suggestedEnd = (now: Date, timezone: string) => localDateTime(new Date(now.getTime() + 30 * 60 * 1000), timezone);
 const durationLabel = (seconds: number) => {
   const minutes = Math.floor(seconds / 60);
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${seconds % 60}s`;
@@ -121,7 +116,7 @@ export function ActivityEntryCard({ entry, onChanged, timezone }: { entry: Entry
   }
   return <article id={`activity-entry-${entry.id}`} className="activity-entry">
     <div className="activity-entry-heading"><strong className="entry-kind-title"><Clock3 className="entry-kind-icon" aria-hidden="true" /><span>{entry.activityName}</span></strong><div className="row-actions">
-      {active && <button className="activity-stop-button" aria-label={`Stop ${entry.activityName}`} title="Stop session" disabled={browsingOffline || !canStop} onClick={() => { setStart(activityTimeOnly(entry.startedAt)); setEnd(suggestedEnd(entry.startedAt, timezone)); setDuration(durationInput(Math.max(1, Math.floor((Date.now() - started) / 1000)))); setEntryMode("end"); setFinishing(true); }}><Square /></button>}
+      {active && <button className="activity-stop-button" aria-label={`Stop ${entry.activityName}`} title="Stop session" disabled={browsingOffline || !canStop} onClick={() => { const stoppedAt = new Date(); setStart(activityTimeOnly(entry.startedAt)); setEnd(suggestedEnd(stoppedAt, timezone)); setDuration(durationInput(Math.max(1, Math.floor((stoppedAt.getTime() - started) / 1000)))); setEntryMode("end"); setFinishing(true); }}><Square /></button>}
       <div className="activity-options" ref={optionsRef}><button className="icon-button" disabled={browsingOffline} aria-label={`${entry.activityName} options`} aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><MoreVertical /></button>{menuOpen && !browsingOffline && <div className="activity-options-menu" role="menu"><button type="button" className="activity-menu-item" role="menuitem" aria-label="Rename activity" title="Rename activity" onClick={() => { setMenuOpen(false); setActivityNameDraft(entry.activityName); setError(""); setRenamingActivity(true); }}><Pencil aria-hidden="true" /></button><button type="button" className="activity-menu-item danger-text" role="menuitem" aria-label="Delete session" title="Delete session" onClick={() => { setMenuOpen(false); setError(""); setConfirmDelete(true); }}><Trash2 aria-hidden="true" /></button></div>}</div>
     </div></div>
     {active ? <div className="activity-entry-time">{entry.startedAt.slice(11, 19)} – In progress</div> : <button type="button" className="activity-entry-time activity-time-trigger" disabled={browsingOffline} aria-label={`Edit time for ${entry.activityName}`} onClick={() => { setStart(activityTimeOnly(entry.startedAt)); setEnd(activityTimeOnly(entry.endedAt!)); setDuration(durationInput(entry.durationSeconds ?? 1)); setEntryMode("end"); setNote(entry.note); setError(""); setEditing(true); }}>{entry.startedAt.slice(11, 19)}–{entry.endedAt!.slice(11, 19)}{entry.date !== entry.endedAt!.slice(0, 10) ? ` · ${entry.endedAt!.slice(0, 10)}` : ""} · {durationLabel(entry.durationSeconds ?? 0)}</button>}
