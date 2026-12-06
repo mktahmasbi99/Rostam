@@ -2,12 +2,15 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
+import { reportServerReachability } from "../lib/connectivity";
 import type { Exercise } from "../lib/types";
 import { ExercisePicker } from "./ExercisePicker";
 
 vi.mock("../lib/api", () => ({
   api: {
     rotations: vi.fn(),
+    skipRotationMember: vi.fn(),
+    day: vi.fn(),
     exercises: vi.fn(),
     exerciseRecommendations: vi.fn(),
     updateRecommendationPause: vi.fn(),
@@ -31,6 +34,7 @@ const exercise: Exercise = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  reportServerReachability("reachable");
   const storage = new Map<string, string>();
   Object.defineProperty(window, "localStorage", {
     configurable: true,
@@ -41,6 +45,7 @@ beforeEach(() => {
     },
   });
   vi.mocked(api.rotations).mockResolvedValue([]);
+  vi.mocked(api.day).mockResolvedValue({ date: "2026-09-17", sections: [], activities: [], workouts: [], supplements: [], dailyNote: null, photoCount: 0 } as never);
   vi.mocked(api.exercises).mockResolvedValue([exercise]);
   vi.mocked(api.exerciseRecommendations).mockResolvedValue({
     groups: [{ muscle: "chest", muscleName: "Chest", lastTrainedDate: "2026-09-01", daysSinceLastTrained: 16, exercises: [{ exercise, lastDoneDate: "2026-09-01", daysSinceLastDone: 16, paused: false }] }],
@@ -103,6 +108,33 @@ describe("ExercisePicker", () => {
     ] }]);
     render(<ExercisePicker day="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
     expect(await screen.findByText("No exercise is up next")).toBeInTheDocument();
+  });
+
+  it("renames skip and immediately projects the saved order", async () => {
+    const user = userEvent.setup();
+    const second = { ...exercise, id: 4, name: "Squat" };
+    const third = { ...exercise, id: 5, name: "Row" };
+    const before = { id: 1, name: "Morning", active: true, members: [
+      { exercise, lastDoneDate: null, daysSinceLastDone: null },
+      { exercise: second, lastDoneDate: null, daysSinceLastDone: null },
+      { exercise: third, lastDoneDate: null, daysSinceLastDone: null },
+    ] };
+    const after = { ...before, members: [
+      { ...before.members[0], skippedUntil: "2026-09-18" }, before.members[1], before.members[2],
+    ] };
+    vi.mocked(api.rotations).mockResolvedValue([before]);
+    vi.mocked(api.skipRotationMember).mockResolvedValue(after);
+    render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /^Skip$/ }));
+    expect(screen.getByRole("spinbutton", { name: "Skip for days" })).toHaveValue(1);
+    expect(screen.getByRole("button", { name: "Save skip" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save skip" }));
+
+    await waitFor(() => expect(document.querySelector(".rotation-result.due strong")).toHaveTextContent("Row"));
+    expect([...document.querySelectorAll(".rotation-result strong")].map((node) => node.textContent)).toEqual(["Row", "Push-ups", "Squat"]);
+    expect(screen.getByRole("button", { name: /Push-ups/ })).toBeEnabled();
   });
 
   it("keeps the library and its measurement filters as the default view", async () => {

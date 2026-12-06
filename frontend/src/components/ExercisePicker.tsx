@@ -4,7 +4,7 @@ import { api } from "../lib/api";
 import { getServerReachability, subscribeServerReachability } from "../lib/connectivity";
 import { exerciseMuscleLabel } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
-import { compareLastDone, rankRotationMembers } from "../lib/recommendationOrder";
+import { compareLastDone, projectRotationMembers } from "../lib/recommendationOrder";
 import type { Exercise, ExerciseRecommendations, MeasurementType, RecommendationItem, Rotation } from "../lib/types";
 import { ExerciseEditor } from "./ExerciseEditor";
 import { ExerciseImage } from "./ExerciseImage";
@@ -57,6 +57,8 @@ function exerciseRecommendationRuns(recommendations: ExerciseRecommendations): R
 export function ExercisePicker({ day, today, presentIds, rotationPresentIds = [], workoutId, onChoose, onClose }: Props) {
   const [view, setView] = useState<View>("library");
   const [rotation, setRotation] = useState<Rotation | null>(null);
+  const [standaloneIds, setStandaloneIds] = useState<number[]>([]);
+  const [standaloneIdsLoaded, setStandaloneIdsLoaded] = useState(false);
   const [loadingRotation, setLoadingRotation] = useState(true);
   const [exercises, setExercises] = useState<Exercise[]>([]);
   const [exercisesLoaded, setExercisesLoaded] = useState(false);
@@ -85,6 +87,25 @@ export function ExercisePicker({ day, today, presentIds, rotationPresentIds = []
   const dismissedPauseMenu = useRef(false);
   const restoringPreference = useRef(false);
   const rotationMode = recommendationMode === "rotation";
+
+  useEffect(() => {
+    let active = true;
+    if (workoutId === undefined) {
+      setStandaloneIds([]);
+      setStandaloneIdsLoaded(true);
+      return;
+    }
+    setStandaloneIdsLoaded(false);
+    api.day(day).then((data) => {
+      if (active) {
+        setStandaloneIds(data.sections.map((section) => section.exercise.id));
+        setStandaloneIdsLoaded(true);
+      }
+    }).catch(() => {
+      if (active) setStandaloneIds([]);
+    });
+    return () => { active = false; };
+  }, [day, workoutId]);
 
   useEffect(() => {
     let active = true;
@@ -232,21 +253,22 @@ export function ExercisePicker({ day, today, presentIds, rotationPresentIds = []
         if ((event.target as HTMLElement).closest(".exercise-result")) dismissedPauseMenu.current = true;
       }}>
       {recommendationMode === "rotation" && rotation && <section className="recommendation-group rotation-recommendations"><h3>{rotation.name}</h3>{(() => {
-          const orderedRows = rankRotationMembers(rotation.members);
+          const presentRotationIds = [...new Set([...presentIds, ...rotationPresentIds, ...standaloneIds])];
+          const orderedRows = projectRotationMembers(rotation.members, day, presentRotationIds);
           const canSkip = day === today && reachability === "reachable";
-          const upNextId = orderedRows.find((member) => !member.paused && !presentIds.includes(member.exercise.id) && !rotationPresentIds.includes(member.exercise.id) &&
-            !(canSkip && member.skippedUntil && member.skippedUntil > day))?.exercise.id;
+          const upNextId = orderedRows.find((member) => !member.paused && !presentRotationIds.includes(member.exercise.id) &&
+            !(member.skippedUntil && member.skippedUntil > day))?.exercise.id;
           const normalizedQuery = rotationQuery.trim().toLocaleLowerCase();
           const visibleRows = orderedRows.filter((member) =>
             `${member.exercise.name} ${exerciseMuscleLabel(member.exercise)}`.toLocaleLowerCase().includes(normalizedQuery),
           );
           return <>{!upNextId && <p className="empty-copy">No exercise is up next</p>}{visibleRows.length ? visibleRows.map((member) => {
-            const added = presentIds.includes(member.exercise.id);
+            const added = presentRotationIds.includes(member.exercise.id);
             const upNext = member.exercise.id === upNextId;
-            const skipped = canSkip && member.skippedUntil && member.skippedUntil > day;
+            const skipped = member.skippedUntil && member.skippedUntil > day;
             return <div key={member.exercise.id}>
               <button className={`exercise-result rotation-result ${upNext ? "due" : ""} ${member.paused ? "muted" : ""}`} disabled={added || member.paused} onClick={() => choose(member.exercise)}><ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} /><span><strong>{member.exercise.name}</strong><small>{elapsed(member.daysSinceLastDone, "Last done")}{member.paused ? " · Paused" : ""}{skipped ? ` · Eligible again ${member.skippedUntil}` : ""}</small>{upNext && <em className="rotation-badge">Up next</em>}{added && <small>Already added</small>}</span></button>
-              {upNext && canSkip && <div className="rotation-skip-control">{skipTarget === member.exercise.id ? <form onSubmit={(event) => { event.preventDefault(); void skip(member); }}><label>Skip for days<input aria-label="Skip for days" type="number" min="1" step="1" required value={skipDays} onChange={(event) => setSkipDays(event.target.value)} /></label><button className="primary" disabled={savingSkip}>{savingSkip ? "Saving…" : "Save skip"}</button><button type="button" disabled={savingSkip} onClick={() => setSkipTarget(null)}>Cancel</button></form> : <button type="button" className="secondary" onClick={() => { setSkipDays("1"); setSkipTarget(member.exercise.id); }}>Skip for days</button>}</div>}
+              {upNext && canSkip && (workoutId === undefined || standaloneIdsLoaded) && <div className="rotation-skip-control">{skipTarget === member.exercise.id ? <form onSubmit={(event) => { event.preventDefault(); void skip(member); }}><label>Skip for days<input aria-label="Skip for days" type="number" min="1" step="1" required value={skipDays} onChange={(event) => setSkipDays(event.target.value)} /></label><button className="primary" disabled={savingSkip}>{savingSkip ? "Saving…" : "Save skip"}</button><button type="button" disabled={savingSkip} onClick={() => setSkipTarget(null)}>Cancel</button></form> : <button type="button" className="secondary" onClick={() => { setSkipDays("1"); setSkipTarget(member.exercise.id); }}>Skip</button>}</div>}
             </div>;
           }) : upNextId ? <p className="empty-copy">No exercises match your search.</p> : null}</>;
         })()}</section>}

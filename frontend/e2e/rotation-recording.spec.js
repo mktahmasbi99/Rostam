@@ -137,7 +137,10 @@ liveTest("skip promotes Up next in daily and workout pickers while skipped exerc
   await page.getByRole("button", { name: "Add to day", exact: true }).click();
   await page.getByRole("menuitem", { name: /Add exercise/ }).click();
   const picker = page.getByRole("dialog").last();
-  await picker.getByRole("button", { name: "Skip for days", exact: true }).click();
+  await expect(picker.locator(".rotation-result")).toHaveCount(members.length);
+  const initialOrder = await picker.locator(".rotation-result strong").allTextContents();
+  await picker.getByRole("button", { name: "Skip", exact: true }).click();
+  await expect(picker.getByRole("spinbutton", { name: "Skip for days" })).toHaveValue("1");
   await picker.getByRole("spinbutton", { name: "Skip for days" }).fill("2");
   await picker.getByRole("button", { name: "Save skip", exact: true }).click();
   await expect(picker.getByText(/Eligible again/).first()).toBeVisible();
@@ -148,6 +151,14 @@ liveTest("skip promotes Up next in daily and workout pickers while skipped exerc
   }).toBe(true);
   const skippedId = ordered[0].members.find((member) => member.skippedUntil).exercise.id;
   const skippedName = members.find((item) => item.id === skippedId).name;
+  const promotedName = initialOrder.find((name) => name !== skippedName);
+  await expect(picker.locator(".rotation-result.due strong")).toHaveText(promotedName);
+  const dailyOrder = await picker.locator(".rotation-result strong").allTextContents();
+  expect(dailyOrder[0]).toBe(promotedName);
+  await picker.getByRole("searchbox", { name: /Search exercises in/ }).fill(skippedName);
+  await expect(picker.locator(".rotation-result strong")).toHaveText(skippedName);
+  await picker.getByRole("searchbox", { name: /Search exercises in/ }).fill("");
+  await expect(picker.locator(".rotation-result strong").first()).toHaveText(promotedName);
   const skippedRow = picker.locator(".rotation-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${skippedName}$`) }) });
   await expect(skippedRow).toContainText("Eligible again");
   await expect(skippedRow).toBeEnabled();
@@ -158,6 +169,16 @@ liveTest("skip promotes Up next in daily and workout pickers while skipped exerc
   }).toBe(true);
 
   await page.getByRole("button", { name: "Add to day", exact: true }).click();
+  await page.getByRole("menuitem", { name: /Add exercise/ }).click();
+  const secondDailyPicker = page.getByRole("dialog").last();
+  await expect(secondDailyPicker.locator(".rotation-result")).toHaveCount(members.length);
+  await secondDailyPicker.getByText(promotedName, { exact: true }).click();
+  await expect.poll(async () => {
+    const data = await (await request.get(`${liveApi}/api/days/${today}`)).json();
+    return data.sections.some((section) => section.exercise.name === promotedName);
+  }).toBe(true);
+
+  await page.getByRole("button", { name: "Add to day", exact: true }).click();
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
   await expect(page.getByText("Workout in progress", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Add exercise", exact: true }).click();
@@ -165,12 +186,21 @@ liveTest("skip promotes Up next in daily and workout pickers while skipped exerc
   const currentNext = workoutPicker.locator(".rotation-result.due");
   await expect(currentNext).toHaveCount(1);
   const alreadyNextName = (await currentNext.locator("strong").textContent()).trim();
-  await currentNext.click();
+  const workoutOrder = await workoutPicker.locator(".rotation-result strong").allTextContents();
+  expect(workoutOrder[0]).toBe(alreadyNextName);
+  expect(alreadyNextName).not.toBe(skippedName);
+  expect(alreadyNextName).not.toBe(promotedName);
+  await expect(currentNext).toContainText("Up next");
+  await workoutPicker.getByRole("button", { name: "Skip", exact: true }).click();
+  await expect(workoutPicker.getByRole("spinbutton", { name: "Skip for days" })).toHaveValue("1");
+  await workoutPicker.getByRole("button", { name: "Save skip", exact: true }).click();
+  await expect(workoutPicker.getByText("No exercise is up next")).toBeVisible();
+  const skippedWorkoutRow = workoutPicker.locator(".rotation-result").filter({ has: page.getByText(alreadyNextName, { exact: true }) });
+  await expect(skippedWorkoutRow).toBeEnabled();
+  await skippedWorkoutRow.click();
   await expect(page.getByRole("button", { name: "Add exercise", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Add exercise", exact: true }).click();
   const reopened = page.getByRole("dialog").last();
-  const existingRow = reopened.locator(".rotation-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${alreadyNextName}$`) }) });
-  await expect(existingRow).toBeEnabled();
-  await existingRow.click();
-  await expect(page.getByLabel("Reps", { exact: true })).toBeVisible();
+  const existingRow = reopened.locator(".rotation-result").filter({ has: page.getByText(alreadyNextName, { exact: true }) });
+  await expect(existingRow).toBeDisabled();
 });
