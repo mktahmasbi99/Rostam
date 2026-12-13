@@ -152,7 +152,7 @@ svg { width: 21px; height: 21px; stroke-width: 2.25; }
 .time-wheel-trigger { width: 100%; min-height: 48px; justify-content: flex-start; padding: 0 14px; border: 1px solid var(--line); background: var(--input); color: var(--ink); font-variant-numeric: tabular-nums; font-weight: 750; }
 .time-wheel-trigger svg { color: var(--accent-dark); }
 .time-wheel-popover { position: relative; z-index: 5; padding: 14px; border: 1px solid var(--line); border-radius: 18px; background: var(--surface-2); box-shadow: var(--shadow); }
-.time-wheel-columns { display: flex; justify-content: center; align-items: end; gap: 12px; }
+.time-wheel-columns { display: flex; justify-content: center; align-items: end; gap: 8px; max-width: 100%; }
 .time-wheel-column { display: grid; justify-items: center; gap: 5px; }
 .time-wheel { position: relative; width: 82px; height: 180px; overflow: hidden; border: 1px solid var(--line); border-radius: 15px; background: var(--input); touch-action: pan-y; user-select: none; cursor: ns-resize; }
 .time-wheel:focus-visible { outline: none; border-color: color-mix(in srgb, var(--ink) 58%, var(--line)); }
@@ -167,6 +167,7 @@ svg { width: 21px; height: 21px; stroke-width: 2.25; }
 .time-wheel-separator { padding-bottom: 72px; color: var(--accent-dark); font-size: 1.5rem; font-weight: 900; }
 .time-wheel-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .time-wheel-actions button { min-height: 40px; padding: 0 12px; }
+@media (max-width: 390px) { .time-wheel-columns { gap: 4px; } .time-wheel { width: 68px; } .time-wheel-popover { padding: 10px 6px; } }
 .notes-group { margin: 20px 0; }
 .notes-group > h2 { font-size: 1.15rem; }
 .exercise-card { position: relative; background: var(--surface); border: 1px solid var(--line); border-radius: 25px; overflow: hidden; box-shadow: var(--shadow); }

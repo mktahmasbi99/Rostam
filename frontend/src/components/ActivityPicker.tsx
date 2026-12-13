@@ -7,6 +7,7 @@ import type { Activity } from "../lib/types";
 import { ActivityDefinitionActionDialog, type ActivityDefinitionAction } from "./ActivityDefinitionActionDialog";
 import { Modal } from "./Modal";
 import { ReadState } from "./ReadState";
+import { TimeWheelField } from "./TimeWheelField";
 
 function zonedNow(timezone: string) {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -119,7 +120,7 @@ export function ActivityPicker({ day, timezone, onClose, onStarted }: { day: str
   }
 
   return <Modal title="Add timed activity" onClose={onClose}>
-    <div className="stack"><label>Start time<input type="time" step="1" value={start} onChange={(event) => setStart(event.target.value)} /></label>
+    <div className="stack"><TimeWheelField label="Start time" value={start} seconds onChange={setStart} />
       {!creating ? <button className="secondary icon-only-action" aria-label="New activity" title="New activity" onClick={() => setCreating(true)}><Plus /></button> : <div className="activity-create"><label>Activity name<input autoFocus value={name} onChange={(event) => setName(event.target.value)} placeholder="BJJ – No Gi" maxLength={100} /></label><button className="primary" disabled={!name.trim()} onClick={() => void create()}>Create</button></div>}
       <ReadState loading={loading} error={error} hasData={loaded} onRetry={() => setLoadRetry((value) => value + 1)} loadingText="Loading activities…" />
       <div className="exercise-results">{loaded && activities.map((activity) => activityRow(activity))}{loaded && !loading && activities.length === 0 && !error && <p className="empty-copy">Create an activity to get started.</p>}{loaded && archived.length > 0 && <details className="archived-activity-results"><summary>Archived activities<ChevronDown aria-hidden="true" /></summary><div>{archived.map((activity) => activityRow(activity, true))}</div></details>}</div>

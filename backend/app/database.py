@@ -2981,6 +2981,10 @@ class RostamDatabase:
     def _validate_activity_range(self, start: datetime, end: datetime) -> None:
         if end - start < timedelta(seconds=1):
             raise DomainError("End time must be at least one second after start time.")
+        local_start = start.astimezone(self.settings.timezone)
+        local_end = end.astimezone(self.settings.timezone)
+        if local_start.date() != local_end.date():
+            raise DomainError("Activity must finish on the selected day.")
 
     def activity_reminder(self) -> dict:
         now = self.now_local()

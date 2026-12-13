@@ -118,16 +118,18 @@ function Wheel({ label, values, selected, onSelect, disabledValues = [] }: { lab
   </div>;
 }
 
-export function TimeWheelField({ label, value, onChange, min = 0, max = MAX_MINUTE, blockedIntervals = [] }: { label: string; value: string; onChange: (value: string) => void; min?: number; max?: number; blockedIntervals?: { startMinute: number; endMinute: number }[] }) {
+export function TimeWheelField({ label, value, onChange, min = 0, max = MAX_MINUTE, blockedIntervals = [], seconds = false }: { label: string; value: string; onChange: (value: string) => void; min?: number; max?: number; blockedIntervals?: { startMinute: number; endMinute: number }[]; seconds?: boolean }) {
   const boundedMin = Math.max(0, Math.min(MAX_MINUTE, min));
   const boundedMax = Math.max(boundedMin, Math.min(MAX_MINUTE, max));
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(parseTime(value));
+  const [draftSecond, setDraftSecond] = useState(Number(value.split(":")[2] ?? "0"));
   const safeValue = Math.max(boundedMin, Math.min(boundedMax, parseTime(value)));
   const selected = Math.max(boundedMin, Math.min(boundedMax, draft));
-  useEffect(() => { if (open) setDraft(safeValue); }, [open, safeValue]);
+  useEffect(() => { if (open) { setDraft(safeValue); setDraftSecond(Number(value.split(":")[2] ?? "0")); } }, [open, safeValue, value]);
   const hour = Math.floor(selected / 60);
   const minute = selected % 60;
+  const second = open ? draftSecond : Number(value.split(":")[2] ?? "0");
   const hours = Array.from({ length: Math.floor(boundedMax / 60) - Math.floor(boundedMin / 60) + 1 }, (_, index) => Math.floor(boundedMin / 60) + index);
   const minutes = Array.from({ length: 60 }, (_, index) => index).filter((item) => hour * 60 + item >= boundedMin && hour * 60 + item <= boundedMax);
   const isBlocked = (minuteOfDay: number) => blockedIntervals.some((interval) => minuteOfDay >= interval.startMinute && minuteOfDay < interval.endMinute);
@@ -147,10 +149,10 @@ export function TimeWheelField({ label, value, onChange, min = 0, max = MAX_MINU
   }
   return <div className="time-wheel-field">
     <span className="time-wheel-field-label">{label}</span>
-    <button type="button" className="time-wheel-trigger" aria-label={label} aria-expanded={open} onClick={() => { setDraft(safeValue); setOpen(!open); }}><Clock3 />{formatTime(safeValue)}</button>
+    <button type="button" className="time-wheel-trigger" aria-label={label} aria-expanded={open} onClick={() => { setDraft(safeValue); setOpen(!open); }}><Clock3 />{formatTime(safeValue)}{seconds ? `:${String(second).padStart(2, "0")}` : ""}</button>
     {open && <div className="time-wheel-popover">
-      <div className="time-wheel-columns"><Wheel label="Hour" values={hours} selected={hour} onSelect={chooseHour} disabledValues={disabledHours} /><span className="time-wheel-separator">:</span><Wheel label="Minute" values={minutes} selected={minute} onSelect={chooseMinute} disabledValues={disabledMinutes} /></div>
-      <div className="time-wheel-actions"><button type="button" className="secondary" onClick={() => setOpen(false)}><X />Cancel</button><button type="button" className="primary" onClick={() => { onChange(formatTime(selected)); setOpen(false); }}><Check />Set time</button></div>
+      <div className="time-wheel-columns"><Wheel label="Hour" values={hours} selected={hour} onSelect={chooseHour} disabledValues={disabledHours} /><span className="time-wheel-separator">:</span><Wheel label="Minute" values={minutes} selected={minute} onSelect={chooseMinute} disabledValues={disabledMinutes} />{seconds && <><span className="time-wheel-separator">:</span><Wheel label="Second" values={Array.from({ length: 60 }, (_, index) => index)} selected={second} onSelect={setDraftSecond} /></>}</div>
+      <div className="time-wheel-actions"><button type="button" className="secondary" onClick={() => setOpen(false)}><X />Cancel</button><button type="button" className="primary" onClick={() => { onChange(`${formatTime(selected)}${seconds ? `:${String(second).padStart(2, "0")}` : ""}`); setOpen(false); }}><Check />Set time</button></div>
     </div>}
   </div>;
 }
