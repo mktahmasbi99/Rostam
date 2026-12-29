@@ -793,5 +793,5 @@ fieldset.dialog-content-controls { display: contents; min-width: 0; margin: 0; p
 .offline-workout-controls { display: flex; justify-content: center; flex-wrap: wrap; gap: 0.5rem; padding: 0.75rem; }
 .offline-workout-controls:empty { display: none; }
 
-.move-notice { position: fixed; z-index: 20; bottom: calc(90px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100% - 24px); padding: 8px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.move-notice { position: fixed; z-index: 39; bottom: calc(var(--day-add-bottom) + var(--day-add-size) + 12px); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100% - 24px); padding: 8px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
 .move-notice button { white-space: nowrap; }

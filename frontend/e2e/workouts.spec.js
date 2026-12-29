@@ -207,6 +207,9 @@ test("move a completed session and workout without leaving the selected day", as
   await page.getByRole("button", { name: "Save workout", exact: true }).click();
   await expect(page.getByText(/Workout moved to/)).toBeVisible();
   await expect(page.getByRole("button", { name: /Weights/ })).toHaveCount(0);
+  const notice = await page.locator(".move-notice").boundingBox();
+  const add = await page.getByRole("button", { name: "Add to day" }).boundingBox();
+  expect(notice.y + notice.height).toBeLessThan(add.y);
   await page.getByRole("button", { name: "View day" }).click();
   await expect(page.getByRole("button", { name: /Weights/ })).toBeVisible();
   await expect(page.getByText("Guard", { exact: true })).toBeVisible();
