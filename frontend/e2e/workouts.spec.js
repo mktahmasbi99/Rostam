@@ -104,8 +104,8 @@ test("backfilled workout preserves the live workout and supports confirmed remov
   await expect(page.getByRole("menuitem", { name: /Start workout/ })).toHaveCount(1);
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
   await page.getByLabel("Workout name").fill("Past gym");
-  const start = await page.getByLabel("Workout start time").inputValue();
-  await page.getByLabel("Workout end time").fill(`${start.slice(0, 10)}T12:00`);
+  await expect(page.getByLabel("Workout start time")).toHaveAttribute("type", "time");
+  await page.getByLabel("Workout end time").fill("12:00");
   await page.getByRole("button", { name: "Save workout", exact: true }).click();
   await expect(page.getByText("Recorded workout", { exact: true })).toBeVisible();
   expect((await (await request.get(`${origin}/api/workouts/active`)).json()).id).toBe(live.id);
@@ -179,4 +179,36 @@ test("new workout sets go directly to the server without using the local pending
     };
     open.onerror = () => reject(open.error);
   }))).toHaveLength(0);
+});
+
+test("move a completed session and workout without leaving the selected day", async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { today } = await (await request.get(`${origin}/api/config`)).json();
+  const past = (days) => new Date(Date.parse(today) - days * 86400000).toISOString().slice(0, 10);
+  const activity = await (await request.post(`${origin}/api/activities`, { data: { name: "Grappling" } })).json();
+  const startedAt = `${past(1)}T15:00:00`;
+  const session = await (await request.post(`${origin}/api/activities/${activity.id}/entries`, { data: { startedAt } })).json();
+  await request.patch(`${origin}/api/activity-entries/${session.id}`, { data: { startedAt, durationSeconds: 3600, note: "Guard" } });
+  await request.post(`${origin}/api/workouts`, { data: { name: "Weights", startedAt, endedAt: `${past(1)}T16:00:00` } });
+
+  await page.goto(origin);
+  await page.getByRole("button", { name: "Previous day" }).click();
+  await page.getByRole("button", { name: "Grappling options" }).click();
+  await page.getByRole("menuitem", { name: "Edit session" }).click();
+  await expect(page.getByLabel("Session date")).toHaveValue(past(1));
+  await page.getByLabel("Session date").fill(past(2));
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText(/Session moved to/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Grappling options" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: /Weights/ }).click();
+  await page.getByRole("button", { name: "Edit workout details" }).click();
+  await page.getByLabel("Workout date").fill(past(2));
+  await page.getByRole("button", { name: "Save workout", exact: true }).click();
+  await expect(page.getByText(/Workout moved to/)).toBeVisible();
+  await expect(page.getByRole("button", { name: /Weights/ })).toHaveCount(0);
+  await page.getByRole("button", { name: "View day" }).click();
+  await expect(page.getByRole("button", { name: /Weights/ })).toBeVisible();
+  await expect(page.getByText("Guard", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit time for Grappling" })).toContainText("15:00:00–16:00:00");
 });

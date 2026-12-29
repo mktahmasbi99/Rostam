@@ -138,7 +138,7 @@ export interface WorkoutExercise {
   sets: ExerciseSet[];
 }
 export interface Workout extends WorkoutSummary { exercises: WorkoutExercise[]; ledgerGeneration?: string; }
-export interface WorkoutPayload { name?: string; startedAt?: string; endedAt?: string; }
+export interface WorkoutPayload { moveToDate?: string; name?: string; startedAt?: string; endedAt?: string; }
 
 export interface DayData {
   date: string;

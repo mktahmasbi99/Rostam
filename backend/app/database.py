@@ -1069,6 +1069,38 @@ class RostamDatabase:
             connection.commit()
             return result
 
+    def _move_workout(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, target: date
+    ) -> tuple[str, str]:
+        zone = self.settings.timezone
+        original = datetime.fromisoformat(row["started_at"]).astimezone(zone).date()
+        offset = target - original
+
+        def shift(timestamp: str) -> str:
+            local = datetime.fromisoformat(timestamp).astimezone(zone)
+            try:
+                shifted = self._resolve_local_occurrence(local.date() + offset, local.time())
+                return self._workout_timestamp(shifted.isoformat())
+            except OverflowError as exc:
+                raise DomainError("Workout date is out of range.") from exc
+
+        start = shift(row["started_at"])
+        end = shift(row["ended_at"])
+        sets = connection.execute(
+            "SELECT s.id, s.occurred_at FROM exercise_sets s "
+            "JOIN workout_exercises x ON x.id = s.workout_exercise_id WHERE x.workout_id = ?",
+            (row["id"],),
+        ).fetchall()
+        now = self._utc_now()
+        for item in sets:
+            occurred = shift(item["occurred_at"])
+            day = datetime.fromisoformat(occurred).astimezone(zone).date()
+            connection.execute(
+                "UPDATE exercise_sets SET occurred_at=?, entry_date=?, updated_at=? WHERE id=?",
+                (occurred, day.isoformat(), now, item["id"]),
+            )
+        return start, end
+
     def update_workout(self, workout_id: int, payload, *, finish: bool = False) -> dict:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1081,6 +1113,18 @@ class RostamDatabase:
                 else row["started_at"]
             )
             end = self._workout_timestamp(payload.endedAt) if payload.endedAt else row["ended_at"]
+            target = getattr(payload, "moveToDate", None)
+            if target is not None:
+                if finish or row["ended_at"] is None:
+                    raise DomainError("Finish the workout before moving it.")
+                if payload.startedAt or payload.endedAt:
+                    raise DomainError("Edit workout times separately from moving the workout.")
+                start, end = self._move_workout(connection, row, self._parse_day(target))
+            elif payload.startedAt:
+                zone = self.settings.timezone
+                original = datetime.fromisoformat(row["started_at"]).astimezone(zone)
+                if datetime.fromisoformat(start).astimezone(zone).date() != original.date():
+                    raise DomainError("Use the workout date to move a completed workout.")
             if finish:
                 end = end or self._utc_now()
             self._validate_workout_range(start, end)
@@ -2893,39 +2937,7 @@ class RostamDatabase:
         note: str,
         duration_seconds: int | None = None,
     ) -> dict:
-        start = self._activity_time(started_at)
-        end = (
-            self._activity_time(ended_at)
-            if ended_at is not None
-            else start + timedelta(seconds=duration_seconds or 0)
-        )
-        self._validate_activity_range(start, end)
-        with self.connect() as connection:
-            row = connection.execute(
-                "SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id WHERE x.id=?",
-                (entry_id,),
-            ).fetchone()
-            if row is None:
-                raise DomainError("Activity entry not found.")
-            self._ensure_activity_interval_available(
-                connection, row["activity_id"], start, end, row["name"], entry_id
-            )
-            connection.execute(
-                "UPDATE activity_entries SET started_at=?, ended_at=?, note=?, updated_at=? WHERE id=?",
-                (
-                    start.isoformat(timespec="microseconds"),
-                    end.isoformat(timespec="microseconds"),
-                    note.strip(),
-                    self._utc_now(),
-                    entry_id,
-                ),
-            )
-            updated = connection.execute(
-                "SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id WHERE x.id=?",
-                (entry_id,),
-            ).fetchone()
-            connection.commit()
-            return self._serialize_activity_entry(updated)
+        return self.update_activity_entry(entry_id, started_at, ended_at, note, duration_seconds)
 
     def delete_activity_entry(self, entry_id: int) -> None:
         with self.connect() as connection:
@@ -2952,12 +2964,21 @@ class RostamDatabase:
         )
         self._validate_activity_range(start, end)
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id WHERE x.id=?",
                 (entry_id,),
             ).fetchone()
             if row is None:
                 raise DomainError("Activity entry not found.")
+            zone = self.settings.timezone
+            original = datetime.fromisoformat(row["started_at"]).astimezone(zone).date()
+            target = start.astimezone(zone).date()
+            if target != original:
+                if row["ended_at"] is None:
+                    raise DomainError("Finish the session before moving it.")
+                if target > self.today():
+                    raise DomainError("Cannot move a session to a future day.")
             self._ensure_activity_interval_available(
                 connection, row["activity_id"], start, end, row["name"], entry_id
             )

@@ -23,12 +23,13 @@ export function WorkoutDetailsForm({ workout, day, today, timezone, onSave, onCl
   onSave: (payload: WorkoutPayload) => Promise<void>; onClose: () => void;
 }) {
   const [name, setName] = useState(workout?.name ?? "");
-  const defaultStart = day === today
-    ? `${day}T${workoutLocalTime(new Date().toISOString(), timezone).slice(11, 16)}`
-    : `${day}T09:00`;
+  const originalDate = workout ? workoutLocalTime(workout.startedAt, timezone).slice(0, 10) : day;
+  const [date, setDate] = useState(originalDate);
   const historical = !workout && day < today;
-  const [start, setStart] = useState(defaultStart);
-  const [end, setEnd] = useState(`${day}T10:00`);
+  const [start, setStart] = useState(() => day === today
+    ? workoutLocalTime(new Date().toISOString(), timezone).slice(11, 16)
+    : "09:00");
+  const [end, setEnd] = useState("10:00");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const saving = useRef(false);
@@ -39,12 +40,17 @@ export function WorkoutDetailsForm({ workout, day, today, timezone, onSave, onCl
       saving.current = true;
       setBusy(true); setError("");
       const payload: WorkoutPayload = { name: name.trim() || "Workout" };
-      if (!workout) payload.startedAt = start;
-      if (historical) payload.endedAt = end;
+      if (workout?.endedAt && date !== originalDate) payload.moveToDate = date;
+      if (!workout) payload.startedAt = `${day}T${start}`;
+      if (historical) payload.endedAt = `${day}T${end}`;
       void onSave(payload).catch((caught) => setError(caught instanceof Error ? caught.message : "Could not save workout.")).finally(() => { saving.current = false; setBusy(false); });
     }}>
       <label>Workout name<input aria-label="Workout name" maxLength={100} placeholder="Workout" value={name} onChange={(event) => setName(event.target.value)} /></label>
-      {historical && <><p className="muted">Times use {timezone}.</p><label>Started<input aria-label="Workout start time" type="datetime-local" value={start} required onChange={(event) => setStart(event.target.value)} /></label><label>Ended<input aria-label="Workout end time" type="datetime-local" value={end} min={start} required onChange={(event) => setEnd(event.target.value)} /></label></>}
+      {workout?.endedAt && <>
+        <label>Workout date<input type="date" required max={today} value={date} onChange={(event) => setDate(event.target.value)} /></label>
+        <p className="muted">Changing the start date moves all exercises and sets with this workout.</p>
+      </>}
+      {historical && <><p className="muted">Times use {timezone}.</p><label>Started<input aria-label="Workout start time" type="time" value={start} required onChange={(event) => setStart(event.target.value)} /></label><label>Ended<input aria-label="Workout end time" type="time" value={end} min={start} required onChange={(event) => setEnd(event.target.value)} /></label></>}
       {error && <p className="error" role="alert">{error}</p>}
       <div className="draft-actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? "Saving…" : "Save workout"}</button></div>
     </form>
@@ -72,7 +78,7 @@ function WorkoutTimeForm({ workout, timezone, onSave, onClose }: {
       if (workout.endedAt) payload.endedAt = `${endDate}T${end}`;
       void onSave(payload).catch((caught) => setError(caught instanceof Error ? caught.message : "Could not save workout time.")).finally(() => { saving.current = false; setBusy(false); });
     }}>
-      <p className="muted">Times use {timezone}. Dates follow the workout and its active day.</p>
+      <p className="muted">Times use {timezone}. {workout.endedAt && "Change the date in Workout details."}</p>
       <label>Started<input aria-label="Workout start time" type="time" value={start} required onChange={(event) => setStart(event.target.value)} /></label>
       {workout.endedAt && <label>Ended<input aria-label="Workout end time" type="time" value={end} required onChange={(event) => setEnd(event.target.value)} /></label>}
       {error && <p className="error" role="alert">{error}</p>}
@@ -81,8 +87,8 @@ function WorkoutTimeForm({ workout, timezone, onSave, onClose }: {
   </Modal>;
 }
 
-export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initialWorkout, browseOnly = false }: {
-  initialWorkout?: Workout; browseOnly?: boolean; id: number; today: string; timezone: string; onClose: () => void; onChanged: () => void;
+export function WorkoutEditor({ id, today, timezone, onClose, onChanged, onMoved, initialWorkout, browseOnly = false }: {
+  onMoved?: (date: string) => void; initialWorkout?: Workout; browseOnly?: boolean; id: number; today: string; timezone: string; onClose: () => void; onChanged: () => void;
 }) {
   const [workout, setWorkout] = useState<Workout | null>(initialWorkout ?? null);
   const reachability = useSyncExternalStore(subscribeServerReachability, getServerReachability, getServerReachability);
@@ -234,7 +240,12 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
     </div>
     <DialogControlsContext.Provider value={readOnly}>
     {picker && <ExercisePicker day={today} today={today} presentIds={[]} rotationPresentIds={workout?.exercises.map((entry) => entry.exercise.id) ?? []} workoutId={id} onClose={() => setPicker(false)} onChoose={(exercise) => void chooseExercise(exercise)} />}
-    {details && workout && <WorkoutDetailsForm workout={workout} day={today} today={today} timezone={timezone} onClose={() => setDetails(false)} onSave={async (payload) => { updateWorkout(await api.updateWorkout(id, payload)); setDetails(false); onChanged(); }} />}
+    {details && workout && <WorkoutDetailsForm workout={workout} day={today} today={today} timezone={timezone} onClose={() => setDetails(false)} onSave={async (payload) => {
+      const saved = await api.updateWorkout(id, payload);
+      updateWorkout(saved);
+      setDetails(false);
+      if (payload.moveToDate) onMoved?.(payload.moveToDate);
+      onChanged(); }} />}
     {editingTime && workout && <WorkoutTimeForm workout={workout} timezone={timezone} onClose={() => setEditingTime(false)} onSave={async (payload) => { updateWorkout(await api.updateWorkout(id, payload)); setEditingTime(false); onChanged(); }} />}
     </DialogControlsContext.Provider>
     {confirmation && <Modal title={confirmation.title} onClose={() => setConfirmation(null)}><p>{confirmation.message}</p><div className="draft-actions"><button onClick={() => setConfirmation(null)}>Cancel</button><button className="primary" onClick={() => { const action = confirmation.action; setConfirmation(null); void action(); }}>Confirm</button></div></Modal>}

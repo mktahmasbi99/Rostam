@@ -54,6 +54,7 @@ from .schemas import (
     WorkoutExerciseAdd,
     WorkoutOrder,
     WorkoutSetWrite,
+    WorkoutUpdate,
     WorkoutWrite,
 )
 
@@ -379,7 +380,7 @@ def get_workout(workout_id: int) -> dict:
 
 
 @app.patch("/api/workouts/{workout_id}")
-def update_workout(workout_id: int, payload: WorkoutWrite) -> dict:
+def update_workout(workout_id: int, payload: WorkoutUpdate) -> dict:
     return database.update_workout(workout_id, payload)
 
 

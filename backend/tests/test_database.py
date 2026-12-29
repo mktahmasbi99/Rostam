@@ -1392,3 +1392,23 @@ def test_activity_duration_and_reminder_cutoff(database, monkeypatch):
     assert [entry["id"] for entry in database.activity_reminder()["entries"]] == [later["id"]]
     database.finish_activity_entry(later["id"], later["startedAt"], "2026-09-17T23:59:59+02:00", "")
     assert database.activity_reminder()["entries"] == []
+
+
+def test_move_activity_session_only_after_finishing_and_without_overlap(database):
+    activity = database.create_activity("Grappling")
+    first = database.start_activity_entry(activity["id"], "2026-09-08T12:00")
+    with pytest.raises(DomainError, match="Finish"):
+        database.update_activity_entry(first["id"], "2026-09-09T12:00", None, "", 3600)
+    database.finish_activity_entry(first["id"], first["startedAt"], None, "Guard", 3600)
+    second = database.start_activity_entry(activity["id"], "2026-09-09T12:30")
+    database.finish_activity_entry(second["id"], second["startedAt"], None, "", 3600)
+    with pytest.raises(DomainError):
+        database.update_activity_entry(first["id"], "2026-09-09T12:00", None, "Guard", 3600)
+    assert database.day("2026-09-08")["activities"][0]["id"] == first["id"]
+    moved = database.update_activity_entry(first["id"], "2026-09-09T10:00", None, "Guard", 3600)
+    assert moved["note"] == "Guard"
+    assert database.day("2026-09-08")["activities"] == []
+    assert [item["id"] for item in database.day("2026-09-09")["activities"]] == [
+        first["id"],
+        second["id"],
+    ]

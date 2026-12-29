@@ -68,6 +68,12 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [openedWorkout, setOpenedWorkout] = useState<{ id: number; browseOnly: boolean } | null>(null);
+  const [move, setMove] = useState<{ kind: string; date: string } | null>(null);
+  useEffect(() => {
+    if (!move) return;
+    const timer = window.setTimeout(() => setMove(null), 10000);
+    return () => window.clearTimeout(timer);
+  }, [move]);
   const [workoutDetailsOpen, setWorkoutDetailsOpen] = useState(false);
   const [startingWorkout, setStartingWorkout] = useState(false);
   const [workoutError, setWorkoutError] = useState("");
@@ -236,6 +242,10 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
 
   return (
     <main className="page day-page">
+      {move && <div className="move-notice" role="status">
+        <span>{move.kind} moved to {formatDay(move.date, today)}</span>
+        <button className="text-button" onClick={() => { setMove(null); onChooseDay?.(move.date); }}>View day</button>
+      </div>}
       <header className="day-header">
         <button className="day-navigation" aria-label="Previous day" title="Previous day" onClick={onPreviousDay}><ChevronLeft /></button>
         <div><h1><button className="day-title" aria-label="Choose a day" onClick={onOpenCalendar}>{formatDay(day, today)}</button></h1></div>
@@ -258,10 +268,10 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
       {workoutError && <p className="error" role="alert">{workoutError}</p>}
       {data.activeWorkout && !data.workouts?.some((item) => item.id === data.activeWorkout?.id) && <button className="workout-resume-banner" onClick={() => setOpenedWorkout({ id: data.activeWorkout!.id, browseOnly: viewingOffline })}>{viewingOffline ? "View" : "Resume"} {data.activeWorkout.name} · workout in progress</button>}
       {!!data.workouts?.length && <section className="workout-day-list" aria-label="Workouts">{data.workouts.map((workout) => <button className="workout-summary-card" key={workout.id} onClick={() => setOpenedWorkout({ id: workout.id, browseOnly: viewingOffline })}><div><span className="workout-status">{workout.endedAt ? "Workout" : "In progress"}</span><h2 className="entry-kind-title"><ClipboardList className="entry-kind-icon" aria-hidden="true" /><span>{workout.name}</span></h2><p>{workoutTimeRange(workout.startedAt, workout.endedAt, timezone)}</p><span>{workout.exerciseCount} exercises · {workout.setCount} sets</span></div><span className="workout-open-label">{workout.endedAt || viewingOffline ? "View" : "Resume"}<ChevronRight /></span></button>)}</section>}
-      {openedWorkout && <Suspense fallback={<div role="status">Loading workout…</div>}><WorkoutEditor id={openedWorkout.id} browseOnly={openedWorkout.browseOnly} today={today} timezone={timezone} onClose={() => { setOpenedWorkout(null); void load(); }} onChanged={() => void load()} /></Suspense>}
+      {openedWorkout && <Suspense fallback={<div role="status">Loading workout…</div>}><WorkoutEditor id={openedWorkout.id} onMoved={(date) => { setOpenedWorkout(null); setMove({ kind: "Workout", date }); }} browseOnly={openedWorkout.browseOnly} today={today} timezone={timezone} onClose={() => { setOpenedWorkout(null); void load(); }} onChanged={() => void load()} /></Suspense>}
       {workoutDetailsOpen && <Suspense fallback={null}><WorkoutDetailsForm day={day} today={today} timezone={timezone} onClose={() => setWorkoutDetailsOpen(false)} onSave={async (payload) => { const workout = await api.createWorkout(payload); setWorkoutDetailsOpen(false); setOpenedWorkout({ id: workout.id, browseOnly: viewingOffline }); void load(); }} /></Suspense>}
 
-      {!!data.activities?.length && <section className="activity-card"><h2>Timed activities</h2><div className="activity-entry-list">{data.activities.map((entry) => <ActivityEntryCard key={entry.id} entry={entry} timezone={timezone} onChanged={() => void load()} />)}</div></section>}
+      {!!data.activities?.length && <section className="activity-card"><h2>Timed activities</h2><div className="activity-entry-list">{data.activities.map((entry) => <ActivityEntryCard key={entry.id} today={today} onMoved={(date) => setMove({ kind: "Session", date })} entry={entry} timezone={timezone} onChanged={() => void load()} />)}</div></section>}
 
       {viewingOffline && Boolean(data.sections.length) && <p id="offline-day-sets" className="empty-copy">Connect to Rostam to add sets from Today.</p>}
       {loaded && <div className="exercise-sections">

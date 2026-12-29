@@ -209,10 +209,10 @@ describe("ActivityEntryCard", () => {
     expect(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" })).toHaveTextContent("17:45:00–18:45:00");
     await user.click(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" }));
 
-    expect(screen.getByRole("heading", { name: "Edit BJJ – No Gi" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Edit session · BJJ – No Gi" })).toBeInTheDocument();
     expect(screen.getByLabelText("Start time")).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "End time" })).toHaveLength(2);
-    expect(screen.queryByLabelText("Activity note")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Activity note")).toHaveValue(entry.note);
   });
 
   it("renames the shared activity definition from the session actions menu", async () => {

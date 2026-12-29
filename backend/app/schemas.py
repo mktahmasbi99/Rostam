@@ -251,6 +251,10 @@ class WorkoutWrite(BaseModel):
     endedAt: str | None = None
 
 
+class WorkoutUpdate(WorkoutWrite):
+    moveToDate: str | None = None
+
+
 class WorkoutExerciseAdd(BaseModel):
     exerciseId: int
 
