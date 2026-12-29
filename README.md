@@ -9,8 +9,8 @@ Rostam is named after the legendary hero of Ferdowsi’s *Shahnameh* (*Book of K
 ## What Rostam 2.0 does
 
 - Logs repetition-, duration-, and timed-repetition sets against a server-authoritative day and time.
-- Groups exercises and sets into live or backfilled workouts, with ordering, server-saved resumption, editable history, and start/end times. Workout sets share exercise history but do not advance daily rotations.
-- Supports timed activities and daily exercise rotations.
+- Groups exercises and sets into live or backfilled workouts, with ordering, server-saved resumption, editable history, and start/end times. Saved workout sets count toward rotation ranking.
+- Supports timed activities and [daily exercise rotations](#daily-exercise-rotations).
 - Treats bodyweight as an explicit resistance state when the exercise permits it. Entering `0` in the kg field is a shortcut that saves as Bodyweight, never as `0 kg`.
 - Locks equipment and bodyweight eligibility when an exercise is created, then derives titles such as `Squats (Resistance Bands)` and uses that equipment automatically while logging.
 - Supports resistance bands, dumbbells, barbells, kettlebells, cables, weight machines, weighted vests, plates, ankle weights, sandbags, and custom equipment.
@@ -23,6 +23,30 @@ Rostam is named after the legendary hero of Ferdowsi’s *Shahnameh* (*Book of K
 - Installs as a connected-only PWA from the Settings page, with browser-specific guidance when a native install prompt is unavailable.
 
 Reusable workout routines and rest timers are deferred; supersets are excluded. There are no goals, reminders, streaks, or perceived-effort fields. See [the 2.0.0 release notes](docs/RELEASE_2.0.0.md) for workout behavior and compatibility.
+
+## Daily exercise rotations
+
+You can save multiple rotations and activate one at a time. When you open the exercise picker, Rostam ranks the active rotation's members using their full set history through the selected date.
+
+1. Exercises you've never performed come first.
+2. The remaining exercises appear in order of **Last done**, oldest date first.
+3. Exercises tied on date, including those never performed, appear alphabetically by name, ignoring case.
+
+**Standalone and workout sets both count.** Saving a set of pull-ups in a live workout updates Last done immediately, even before you finish the workout. If pull-ups were your least recently performed exercise, another exercise can now become **Up next**. The same history applies across rotations.
+
+Only the latest set date matters. Extra sets on the same day, weight, reps, and time of day don't affect priority. Rest days leave the ranking unchanged. Backfilling, editing, or deleting sets can change the order if the latest date changes.
+
+### How Up next works
+
+Rostam highlights the first eligible member. It passes over paused exercises and exercises already added to the day's standalone list. Inside a workout, it also passes over exercises already in that workout. Adding an exercise without saving a set leaves Last done unchanged.
+
+On Today, you can **Skip** the current suggestion for a whole number of calendar days. Skipping for two days on Monday makes the exercise eligible again on Wednesday at its usual history-based priority. The skip applies only to that rotation. You can still select the exercise manually. Pausing recommendations applies across rotations.
+
+### Choosing members
+
+Recording a workout never adds exercises to a rotation automatically. When you choose a standalone exercise outside the active rotation on Today, you can select **Just record it** or **Add to rotation**.
+
+In the rotation editor, **Look back (days)** defaults to seven days including today. **Use range** fills the draft selection with distinct, unarchived exercises that have a standalone set in that period. Workout sets don't contribute to this list. The range only helps you choose members and never limits the history used for ranking.
 
 ## Run locally
 
