@@ -63,6 +63,12 @@ const json = (method: string, body?: unknown): RequestInit => ({
 export const api = {
   supplements: (signal?: AbortSignal) => request<SupplementProduct[]>("/api/supplements", { signal }),
   supplement: (id: number, signal?: AbortSignal) => request<SupplementHistory>(`/api/supplements/${id}`, { signal }),
+  uploadSupplementPhoto: (id: number, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<SupplementProduct>(`/api/supplements/${id}/photo`, { method: "PUT", body: form });
+  },
+  deleteSupplementPhoto: (id: number) => request<void>(`/api/supplements/${id}/photo`, { method: "DELETE" }),
   saveSupplement: (payload: SupplementPayload, id?: number) => id === undefined
     ? request<SupplementProduct>("/api/supplements", json("POST", payload))
     : request<SupplementProduct>(`/api/supplements/${id}`, json("PUT", payload)),

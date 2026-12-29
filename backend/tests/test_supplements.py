@@ -1,7 +1,10 @@
+import sqlite3
 from datetime import datetime
+from io import BytesIO
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app import main
 from app.schemas import SupplementIntakeWrite, SupplementWrite
@@ -18,6 +21,87 @@ PRODUCT = {
     "startDate": "2026-11-13",
     "rating": 4,
 }
+
+
+def photo_bytes(color="red", size=(640, 900)):
+    output = BytesIO()
+    Image.new("RGB", size, color).save(output, "PNG")
+    return output.getvalue()
+
+
+def test_supplement_photos_are_separate_and_replacement_is_atomic(client, database, monkeypatch):
+    first = client.post("/api/supplements", json=PRODUCT).json()
+    second = client.post("/api/supplements", json={**PRODUCT, "name": "Other"}).json()
+    path = f"/api/supplements/{first['id']}"
+    other = f"/api/supplements/{second['id']}"
+    assert first["photoRevision"] is None
+    assert client.get(f"{path}/photo").status_code == 400
+
+    def upload(data):
+        return client.put(f"{path}/photo", files={"file": ("bottle.png", data, "image/png")})
+
+    saved = upload(photo_bytes()).json()
+    original = client.get(f"{path}/photo").content
+    assert saved["photoRevision"]
+    assert client.get(f"{path}/photo?thumbnail=true").headers["content-type"] == "image/jpeg"
+    assert client.get(f"{other}/photo").status_code == 400
+    assert upload(b"not an image").status_code == 400
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "MAX_PHOTO_BYTES", 10)
+        assert upload(photo_bytes()).status_code == 400
+    assert client.get(f"{path}/photo").content == original
+    assert client.get(path).json()["product"]["photoRevision"] == saved["photoRevision"]
+    replacement = upload(photo_bytes("blue")).json()
+    assert replacement["photoRevision"] != saved["photoRevision"]
+    assert client.get("/api/days/2026-11-17").json()["supplements"][0]["photoRevision"]
+    assert client.get("/api/days/2026-11-17/photos").json() == []
+    assert client.post(f"{path}/archive").status_code == 204
+    assert client.post(f"{path}/restore").status_code == 204
+    assert client.get(f"{path}/photo").status_code == 200
+    assert client.delete(f"{path}/photo").status_code == 204
+    assert client.get(path).json()["product"]["photoRevision"] is None
+    assert client.get(f"{path}/photo").status_code == 400
+    upload(photo_bytes())
+    assert client.request("DELETE", path, json={"confirmation": "DELETE"}).status_code == 204
+    with database.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM supplement_photos").fetchone()[0] == 0
+
+
+def test_supplement_photo_backup_and_schema_20_migration(client, database):
+    product = client.post("/api/supplements", json=PRODUCT).json()
+    path = f"/api/supplements/{product['id']}"
+    assert (
+        client.post(
+            f"{path}/intakes", json={"takenAt": "2026-11-17T10:00", "quantity": "1"}
+        ).status_code
+        == 204
+    )
+    assert (
+        client.put(
+            f"{path}/stock", json={"startingBalance": "10", "effectiveAt": "2026-11-17T09:00"}
+        ).status_code
+        == 204
+    )
+    old = database.create_backup("on-demand")
+    with sqlite3.connect(database.backup_path(old["id"])) as connection:
+        connection.execute("DROP TABLE supplement_photos")
+        connection.execute("ALTER TABLE supplement_products DROP COLUMN photo_revision")
+        connection.execute("DELETE FROM schema_migrations WHERE version=21")
+    database.restore_backup(old["id"], "RESTORE")
+    before = client.get(path).json()
+    assert before["product"]["photoRevision"] is None
+    assert before["stock"]["balance"] == "9"
+    assert before["days"][0]["quantity"] == "1"
+    revision = client.put(f"{path}/photo", files={"file": ("bottle.png", photo_bytes())}).json()[
+        "photoRevision"
+    ]
+    image = client.get(f"{path}/photo").content
+    new = database.create_backup("on-demand")
+    client.delete(f"{path}/photo")
+    database.restore_backup(new["id"], "RESTORE")
+    assert client.get(path).json()["product"]["photoRevision"] == revision
+    assert client.get(f"{path}/photo").content == image
+    assert client.get(path).json()["stock"] == before["stock"]
 
 
 @pytest.fixture
@@ -250,9 +334,10 @@ def test_delete_supplement_requires_confirmation_and_removes_only_its_data(clien
 
 def test_migrate_existing_database_to_supplements(database):
     with database.connect() as connection, connection:
+        connection.execute("DROP TABLE supplement_photos")
         for table in ("supplement_intakes", "supplement_notes", "supplement_products"):
             connection.execute(f"DROP TABLE {table}")
-        connection.execute("DELETE FROM schema_migrations WHERE version=18")
+        connection.execute("DELETE FROM schema_migrations WHERE version IN (18, 21)")
     database.migrate()
     database.migrate()
     product = database.save_supplement(SupplementWrite(**PRODUCT))

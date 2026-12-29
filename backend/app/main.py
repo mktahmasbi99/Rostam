@@ -47,6 +47,7 @@ from .schemas import (
     RotationSkip,
     SetWrite,
     SupplementIntakeWrite,
+    SupplementProduct,
     SupplementRatingWrite,
     SupplementStockWrite,
     SupplementWrite,
@@ -206,12 +207,12 @@ def remove_day_exercise(day: str, exercise_id: int) -> None:
     database.remove_day_exercise(day, exercise_id)
 
 
-@app.get("/api/supplements")
+@app.get("/api/supplements", response_model=list[SupplementProduct])
 def list_supplements() -> list[dict]:
     return database.list_supplements()
 
 
-@app.post("/api/supplements", status_code=201)
+@app.post("/api/supplements", status_code=201, response_model=SupplementProduct)
 def create_supplement(payload: SupplementWrite) -> dict:
     return database.save_supplement(payload)
 
@@ -221,9 +222,36 @@ def supplement_history(product_id: int) -> dict:
     return database.supplement_history(product_id)
 
 
-@app.put("/api/supplements/{product_id}")
+@app.put("/api/supplements/{product_id}", response_model=SupplementProduct)
 def update_supplement(product_id: int, payload: SupplementWrite) -> dict:
     return database.save_supplement(payload, product_id)
+
+
+@app.put("/api/supplements/{product_id}/photo", response_model=SupplementProduct)
+async def upload_supplement_photo(product_id: int, file: UploadFile = File()):  # noqa: B008
+    try:
+        source = bytearray()
+        while chunk := await file.read(1024 * 1024):
+            if len(source) + len(chunk) > MAX_PHOTO_BYTES:
+                raise DomainError("Each source photo must be 50 MiB or smaller.")
+            source.extend(chunk)
+        return await asyncio.to_thread(database.save_supplement_photo, product_id, bytes(source))
+    finally:
+        await file.close()
+
+
+@app.get("/api/supplements/{product_id}/photo")
+def get_supplement_photo(product_id: int, thumbnail: bool = False) -> Response:
+    return Response(
+        database.supplement_photo(product_id, thumbnail=thumbnail),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.delete("/api/supplements/{product_id}/photo", status_code=204)
+def delete_supplement_photo(product_id: int) -> None:
+    database.delete_supplement_photo(product_id)
 
 
 @app.delete("/api/supplements/{product_id}", status_code=204)

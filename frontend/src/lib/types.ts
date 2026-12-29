@@ -166,6 +166,7 @@ export interface SupplementProduct extends SupplementPayload {
   id: number;
   rating: number | null;
   archived: boolean;
+  photoRevision?: string | null;
 }
 
 export interface SupplementCard extends SupplementProduct {

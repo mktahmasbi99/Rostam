@@ -94,6 +94,22 @@ class SupplementWrite(BaseModel):
     rating: int | None = Field(default=None, ge=1, le=5)
 
 
+class SupplementProduct(BaseModel):
+    id: int
+    name: str
+    brand: str
+    form: str
+    unit: str
+    amountPerUnit: str
+    amountUnit: str
+    dailyTarget: str | None
+    intervalDays: int
+    startDate: str
+    rating: int | None
+    archived: bool
+    photoRevision: str | None
+
+
 class SupplementStockWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

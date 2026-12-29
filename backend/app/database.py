@@ -78,7 +78,7 @@ SEED_EXERCISES = (
 
 BACKUP_APP_ID = "rostam"
 BACKUP_FORMAT_VERSION = 1
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 MUSCLE_GROUPS = (
     ("abs", "Abs"),
     ("back", "Back"),
@@ -922,6 +922,21 @@ class RostamDatabase:
                 if "skipped_until" not in member_columns:
                     connection.execute("ALTER TABLE rotation_members ADD COLUMN skipped_until TEXT")
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (20)")
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 21"
+            ).fetchone():
+                connection.executescript("""
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE supplement_products ADD COLUMN photo_revision TEXT;
+                    CREATE TABLE supplement_photos (
+                        product_id INTEGER PRIMARY KEY REFERENCES supplement_products(id)
+                            ON DELETE CASCADE,
+                        jpeg BLOB NOT NULL,
+                        thumbnail_jpeg BLOB NOT NULL
+                    );
+                    INSERT INTO schema_migrations(version) VALUES (21);
+                    COMMIT;
+                """)
             connection.execute(
                 """
                 INSERT OR IGNORE INTO backup_metadata(
@@ -2387,7 +2402,42 @@ class RostamDatabase:
             "startDate": row["start_date"],
             "rating": row["rating"],
             "archived": row["archived_at"] is not None,
+            "photoRevision": row["photo_revision"],
         }
+
+    def save_supplement_photo(self, product_id: int, source: bytes) -> dict:
+        jpeg, thumbnail, _, _ = self._process_photo(source)
+        with self.connect() as connection, connection:
+            self._supplement_row(connection, product_id)
+            connection.execute(
+                """INSERT INTO supplement_photos(product_id, jpeg, thumbnail_jpeg) VALUES (?, ?, ?)
+                   ON CONFLICT(product_id) DO UPDATE SET
+                       jpeg=excluded.jpeg, thumbnail_jpeg=excluded.thumbnail_jpeg""",
+                (product_id, jpeg, thumbnail),
+            )
+            connection.execute(
+                "UPDATE supplement_products SET photo_revision=? WHERE id=?",
+                (uuid.uuid4().hex, product_id),
+            )
+            return self._supplement_product(self._supplement_row(connection, product_id))
+
+    def supplement_photo(self, product_id: int, *, thumbnail: bool) -> bytes:
+        column = "thumbnail_jpeg" if thumbnail else "jpeg"
+        with self.connect() as connection:
+            row = connection.execute(
+                f"SELECT {column} FROM supplement_photos WHERE product_id=?", (product_id,)
+            ).fetchone()
+            if row is None:
+                raise DomainError("Supplement photo not found.")
+            return row[0]
+
+    def delete_supplement_photo(self, product_id: int) -> None:
+        with self.connect() as connection, connection:
+            self._supplement_row(connection, product_id)
+            connection.execute("DELETE FROM supplement_photos WHERE product_id=?", (product_id,))
+            connection.execute(
+                "UPDATE supplement_products SET photo_revision=NULL WHERE id=?", (product_id,)
+            )
 
     @staticmethod
     def _supplement_row(connection: sqlite3.Connection, product_id: int) -> sqlite3.Row:
