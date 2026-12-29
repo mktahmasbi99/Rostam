@@ -47,11 +47,24 @@ test("native touch momentum travels farther for a fast flick and settles on a ro
   expect(slow).toBeGreaterThan(30);
   expect(fast).toBeGreaterThan(slow);
   const wheel = page.getByRole("spinbutton", { name: "Minute", exact: true });
-  const alignment = await wheel.locator(".time-wheel-scroll").evaluate((element) => Math.abs(element.scrollTop - Number(element.parentElement.getAttribute("aria-valuenow")) * 36));
+  const alignment = await wheel.locator(".time-wheel-scroll").evaluate((element) => Math.abs(element.scrollTop - Math.round(element.scrollTop / 36) * 36));
   expect(alignment).toBeLessThanOrEqual(1);
   await page.screenshot({ path: "/tmp/rostam-time-picker-mobile.png" });
   await page.getByRole("button", { name: "Set time", exact: true }).click();
   await expect(page.getByRole("button", { name: "Time", exact: true })).toHaveText(`12:${String(fast).padStart(2, "0")}`);
+});
+
+test("touch swipes wrap the minute without changing the hour", async ({ page }) => {
+  await openPicker(page);
+  const minute = page.getByRole("spinbutton", { name: "Minute", exact: true });
+  const hour = page.getByRole("spinbutton", { name: "Hour", exact: true });
+  await minute.press("End");
+  const wrapped = await swipe(page, 100);
+  expect(wrapped).toBeLessThan(20);
+  await expect(hour).toHaveAttribute("aria-valuenow", "12");
+  await page.getByRole("button", { name: "Set time", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Time", exact: true }))
+    .toHaveText(`12:${String(wrapped).padStart(2, "0")}`);
 });
 
 test.describe("desktop controls", () => {
@@ -63,7 +76,7 @@ test.describe("desktop controls", () => {
     await wheel.hover();
     await page.mouse.wheel(0, 100);
     await expect(wheel).toHaveAttribute("aria-valuenow", "31");
-    await wheel.locator(".time-wheel-option").filter({ hasText: /^33$/ }).click();
+    await wheel.locator(".time-wheel-option").filter({ hasText: /^33$/ }).nth(4).click();
     await expect(wheel).toHaveAttribute("aria-valuenow", "33");
     const box = await wheel.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 36);
@@ -75,7 +88,31 @@ test.describe("desktop controls", () => {
     await expect(wheel).toHaveAttribute("aria-valuenow", "59");
     await wheel.press("Home");
     await expect(wheel).toHaveAttribute("aria-valuenow", "0");
-    await expect(wheel.locator(".time-wheel-scroll")).toHaveJSProperty("scrollTop", 0);
+    await expect(wheel.locator(".time-wheel-scroll")).toHaveJSProperty("scrollTop", 4 * 60 * 36);
+  });
+
+  test("wraps repeatedly with keyboard and mouse wheel in both directions", async ({ page }) => {
+    await openPicker(page);
+    const minute = page.getByRole("spinbutton", { name: "Minute", exact: true });
+    const hour = page.getByRole("spinbutton", { name: "Hour", exact: true });
+    await minute.press("End");
+    await minute.hover();
+    await page.mouse.wheel(0, 100);
+    await expect(minute).toHaveAttribute("aria-valuenow", "0");
+    await page.mouse.wheel(0, -100);
+    await expect(minute).toHaveAttribute("aria-valuenow", "59");
+    for (let i = 0; i < 3; i++) {
+      await minute.press("Home");
+      await minute.press("ArrowDown");
+      await expect(minute).toHaveAttribute("aria-valuenow", "59");
+      await minute.press("ArrowUp");
+      await expect(minute).toHaveAttribute("aria-valuenow", "0");
+    }
+    await minute.press("ArrowDown");
+    await expect(minute).toHaveAttribute("aria-valuenow", "59");
+    await expect(hour).toHaveAttribute("aria-valuenow", "12");
+    await page.getByRole("button", { name: "Set time", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Time", exact: true })).toHaveText("12:59");
   });
 });
 
