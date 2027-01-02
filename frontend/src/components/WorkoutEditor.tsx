@@ -170,14 +170,12 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, onMoved
     if (existing) {
       setPicker(false);
       requestAnimationFrame(() => document.getElementById(`workout-exercise-${existing.id}`)?.scrollIntoView?.({ block: "center", behavior: "smooth" }));
-      setDraft({ entryId: existing.id }); setDraftKey((value) => value + 1);
       return;
     }
     await mutate(async () => {
       const next = await api.addWorkoutExercise(id, exercise.id);
       setWorkout(next); setPicker(false);
       const member = next.exercises.find((item) => item.exercise.id === exercise.id)!;
-      setDraft({ entryId: member.id }); setDraftKey((value) => value + 1);
       requestAnimationFrame(() => document.getElementById(`workout-exercise-${member.id}`)?.scrollIntoView?.({ block: "center", behavior: "smooth" }));
     });
   }

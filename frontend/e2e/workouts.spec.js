@@ -20,7 +20,11 @@ async function addExercise(page, name) {
   await page.getByRole("button", { name: "Add exercise", exact: true }).click();
   const picker = page.getByRole("dialog").last();
   await picker.locator("button.exercise-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).first().click();
-  await expect(page.getByRole("checkbox", { name: "Save set" })).toBeVisible();
+  const card = page.locator(".workout-exercise").filter({ has: page.getByRole("heading", { name: new RegExp(`^\\d+\\. ${name}$`) }) });
+  await expect(card).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "Save set" })).toHaveCount(0);
+  await card.getByRole("button", { name: "Add set", exact: true }).click();
+  await expect(card.getByRole("checkbox", { name: "Save set" })).toBeVisible();
 }
 async function saveReps(page, reps) {
   const count = await page.getByRole("checkbox", { name: /Saved set/ }).count();
@@ -34,6 +38,13 @@ async function saveReps(page, reps) {
 async function cancelDraft(page) {
   const cancel = page.getByRole("button", { name: "Cancel", exact: true });
   if (await cancel.count()) await cancel.click();
+}
+async function reselectExercise(page, name) {
+  await page.getByRole("button", { name: "Add exercise", exact: true }).click();
+  const picker = page.getByRole("dialog").last();
+  await picker.locator("button.exercise-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).first().click();
+  await expect(page.locator(".workout-exercise").filter({ hasText: name })).toHaveCount(1);
+  await expect(page.getByRole("checkbox", { name: "Save set" })).toHaveCount(0);
 }
 
 for (const width of [390, 1280]) {
@@ -51,6 +62,7 @@ for (const width of [390, 1280]) {
       await expect(page.getByRole("checkbox", { name: "Saved set 1; uncheck to edit" })).toBeVisible();
       await saveReps(page, 8);
       await cancelDraft(page);
+      await reselectExercise(page, "Push-ups");
       await addExercise(page, "Squats");
       await saveReps(page, 12);
       await cancelDraft(page);
@@ -74,6 +86,7 @@ for (const width of [390, 1280]) {
       await expect(page.getByText("2 exercises · 3 sets", { exact: true })).toBeVisible();
       await page.getByRole("button", { name: "Finish workout", exact: true }).click();
       await expect(page.getByText("Recorded workout", { exact: true })).toBeVisible();
+      await reselectExercise(page, "Push-ups");
       const saved = page.getByRole("checkbox", { name: "Saved set 1; uncheck to edit" }).first();
       await saved.click();
       await page.getByLabel("Reps", { exact: true }).fill("13");

@@ -117,8 +117,10 @@ describe("DayPage exercise notes", () => {
     expect(await screen.findByRole("button", { name: "Add exercise note" })).toBeInTheDocument();
   });
 
-  it("saves a newly selected exercise before opening its first set editor", async () => {
+  it("opens the first set editor only when requested", async () => {
     const user = userEvent.setup();
+    vi.mocked(api.prefill).mockClear().mockResolvedValue({ source: "previous", time: null, repetitions: 12, durationMinutes: null, durationSeconds: null, holdMinutes: null, holdSeconds: null, resistanceKind: "bodyweight", weightKg: null });
+    vi.mocked(api.config).mockResolvedValue({ today: "2026-09-17", timezone: "Europe/Warsaw", version: "1" });
     vi.mocked(api.day).mockResolvedValueOnce({ date: "2026-09-17", sections: [] }).mockResolvedValue({
       date: "2026-09-17",
       sections: [{ exercise, displayOrder: 1, total: 0, sets: [] }],
@@ -133,7 +135,23 @@ describe("DayPage exercise notes", () => {
 
     expect(await screen.findByRole("button", { name: "Add exercise note" })).toBeInTheDocument();
     expect(api.addDayExercise).toHaveBeenCalledWith("2026-09-17", exercise.id);
+    expect(screen.getByText("No sets recorded")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Save set" })).not.toBeInTheDocument();
+    expect(api.prefill).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Add set" }));
     expect(await screen.findByRole("checkbox", { name: "Save set" })).not.toBeChecked();
+    await waitFor(() => expect(screen.getByLabelText("Reps", { exact: true })).toHaveValue(12));
+  });
+
+  it("keeps planned sets unavailable while viewing offline", async () => {
+    vi.mocked(api.day).mockResolvedValue({
+      date: "2026-09-16",
+      sections: [{ exercise, displayOrder: 1, total: 0, sets: [] }],
+    });
+    render(<DayPage day="2026-09-16" today="2026-09-17" viewingOffline onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+    expect(await screen.findByText("No sets recorded")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add set" })).toBeDisabled();
+    expect(screen.queryByRole("checkbox", { name: "Save set" })).not.toBeInTheDocument();
   });
 
   it("opens the add menu with keyboard navigation and restores focus on Escape", async () => {

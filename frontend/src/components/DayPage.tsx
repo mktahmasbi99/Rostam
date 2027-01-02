@@ -172,7 +172,6 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
 
   async function addExerciseToDay(exercise: Exercise) {
     await api.addDayExercise(day, exercise.id);
-    setAddingTo(exercise.id);
     await load();
   }
 

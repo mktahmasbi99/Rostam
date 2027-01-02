@@ -39,9 +39,10 @@ const liveTest = test.extend({
   },
 });
 
-liveTest.use({ serviceWorkers: "block", actionTimeout: 5000 });
+liveTest.use({ serviceWorkers: "block", actionTimeout: 5000, timezoneId: "Europe/Warsaw" });
 for (const choice of ["Just record it", "Add to rotation"]) {
   liveTest(`${choice} saves outside-rotation exercises against the real backend`, async ({ page, request, liveApi }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
     const exercises = await (await request.get(`${liveApi}/api/exercises`)).json();
     const member = exercises.find((item) => item.measurementType === "repetitions" && !item.equipment);
     const newcomer = await (await request.post(`${liveApi}/api/exercises`, { data: { baseName: "Checkbox regression", measurementType: "repetitions", equipment: null, allowBodyweight: true } })).json();
@@ -49,6 +50,9 @@ for (const choice of ["Just record it", "Add to rotation"]) {
     await request.put(`${liveApi}/api/rotations/${rotation.id}/members`, { data: { exerciseIds: [member.id] } });
     await request.post(`${liveApi}/api/rotations/${rotation.id}/activate`, { data: {} });
     const { today } = await (await request.get(`${liveApi}/api/config`)).json();
+    const offset = new Intl.DateTimeFormat("en", { timeZone: "Europe/Warsaw", timeZoneName: "shortOffset" })
+      .formatToParts(new Date(`${today}T12:00:00Z`)).find((part) => part.type === "timeZoneName").value.replace("GMT", "").replace(/(\d)$/, "0$1") + ":00";
+    await page.clock.setFixedTime(new Date(`${today}T08:00:00${offset}`));
     const missingChoice = await request.post(`${liveApi}/api/days/${today}/exercises/${newcomer.id}/sets`, { data: { repetitions: 8, resistanceKind: "bodyweight" } });
     expect(missingChoice.ok()).toBe(false);
     expect(await missingChoice.text()).toContain("Choose Add to rotation");
@@ -67,7 +71,27 @@ for (const choice of ["Just record it", "Add to rotation"]) {
     await page.getByPlaceholder("Search exercises", { exact: true }).fill("Checkbox regression");
     await page.getByRole("button", { name: /Checkbox regression/ }).click();
     await page.getByRole("button", { name: choice, exact: true }).click();
-    await expect(page.getByText("No sets recorded")).toBeVisible();
+    const card = page.locator(".exercise-card").filter({ hasText: newcomer.name });
+    await expect(card.getByText("No sets recorded")).toBeVisible();
+    await expect(page.getByRole("checkbox", { name: "Save set" })).toHaveCount(0);
+    await page.reload();
+    await expect(card.getByRole("button", { name: "Add set" })).toBeVisible();
+    await expect(page.getByRole("checkbox", { name: "Save set" })).toHaveCount(0);
+    expect(await page.evaluate(() => document.activeElement?.matches("input, textarea"))).toBe(false);
+    await page.clock.setFixedTime(new Date(`${today}T16:21:00${offset}`));
+    await card.getByRole("button", { name: "Add set" }).click();
+    await expect(card.getByRole("button", { name: "Time", exact: true })).toHaveText("16:21");
+    const planned = await (await request.get(`${liveApi}/api/days/${today}`)).json();
+    expect(planned.sections.find((section) => section.exercise.id === newcomer.id).sets).toHaveLength(0);
+    const draft = card.locator(".set-swipe-content").filter({ has: page.locator(".set-draft") });
+    const box = await draft.boundingBox();
+    await page.mouse.move(box.x + box.width - 3, box.y + 3);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width - 93, box.y + 3, { steps: 8 });
+    await page.mouse.up();
+    await card.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(card.getByRole("button", { name: "Add set" })).toBeVisible();
+    await card.getByRole("button", { name: "Add set" }).click();
     await page.getByLabel("Reps", { exact: true }).fill("8");
     await page.getByRole("checkbox", { name: "Save set", exact: true }).click();
     await expect(page.getByRole("checkbox", { name: "Saved set 1; uncheck to edit" })).toBeChecked();
@@ -100,7 +124,8 @@ liveTest("a selected exercise survives refresh and is removed using its trash bu
   await page.getByRole("button", { name: "Add to day", exact: true }).click();
   await page.getByRole("menuitem", { name: /Add exercise/ }).click();
   await page.getByRole("button", { name: /Push-ups/ }).first().click();
-  await expect(page.getByRole("checkbox", { name: "Save set", exact: true })).toBeVisible();
+  await expect(page.locator(".exercise-card.pending-card")).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "Save set", exact: true })).toHaveCount(0);
 
   await page.reload();
   const card = page.locator(".exercise-card.pending-card");
