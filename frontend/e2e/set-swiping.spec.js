@@ -12,7 +12,7 @@ async function setup(page, { failDelete = false, count = 2 } = {}) {
     if (path === "/api/exercises/1/prefill") return route.fulfill({ json: { source: "previous", repetitions: 12, resistanceKind: "bodyweight", weightKg: null } });
     if (route.request().method() === "DELETE") {
       state.deletions++;
-      if (state.failDelete) return route.fulfill({ status: 503, json: { detail: "Deletion failed; please refresh" } });
+      if (state.failDelete) return route.fulfill({ status: 400, json: { detail: "Deletion failed; please refresh" } });
       state.sets = state.sets.filter((set) => set.id !== Number(path.split("/").at(-1)));
       return route.fulfill({ status: 204 });
     }

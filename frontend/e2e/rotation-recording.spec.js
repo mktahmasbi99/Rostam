@@ -58,7 +58,10 @@ for (const choice of ["Just record it", "Add to rotation"]) {
     expect(await missingChoice.text()).toContain("Choose Add to rotation");
     await page.route("**/api/**", async (route) => {
       const url = new URL(route.request().url());
-      await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}` }) });
+      const headers = { ...route.request().headers() };
+    delete headers.origin;
+    delete headers["sec-fetch-site"];
+    await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}`, headers }) });
     });
     await page.goto("/");
     await page.getByRole("button", { name: "Add to day", exact: true }).click();
@@ -117,7 +120,10 @@ liveTest("a selected exercise survives refresh and is removed using its trash bu
   await page.setViewportSize({ width: 393, height: 844 });
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
-    await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}` }) });
+    const headers = { ...route.request().headers() };
+    delete headers.origin;
+    delete headers["sec-fetch-site"];
+    await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}`, headers }) });
   });
   await page.goto("/");
 
@@ -156,7 +162,10 @@ liveTest("skip promotes Up next in daily and workout pickers while skipped exerc
   const { today } = await (await request.get(`${liveApi}/api/config`)).json();
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
-    await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}` }) });
+    const headers = { ...route.request().headers() };
+    delete headers.origin;
+    delete headers["sec-fetch-site"];
+    await route.fulfill({ response: await route.fetch({ url: `${liveApi}${url.pathname}${url.search}`, headers }) });
   });
   await page.goto("/");
   await page.getByRole("button", { name: "Add to day", exact: true }).click();
