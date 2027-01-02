@@ -117,8 +117,10 @@ describe("DayPage exercise notes", () => {
     expect(await screen.findByRole("button", { name: "Add exercise note" })).toBeInTheDocument();
   });
 
-  it("saves a newly selected exercise before opening its first set editor", async () => {
+  it("opens the first set editor only when requested", async () => {
     const user = userEvent.setup();
+    vi.mocked(api.prefill).mockClear().mockResolvedValue({ source: "previous", time: null, repetitions: 12, durationMinutes: null, durationSeconds: null, holdMinutes: null, holdSeconds: null, resistanceKind: "bodyweight", weightKg: null });
+    vi.mocked(api.config).mockResolvedValue({ today: "2026-09-17", timezone: "Europe/Warsaw", version: "1" });
     vi.mocked(api.day).mockResolvedValueOnce({ date: "2026-09-17", sections: [] }).mockResolvedValue({
       date: "2026-09-17",
       sections: [{ exercise, displayOrder: 1, total: 0, sets: [] }],
@@ -133,7 +135,23 @@ describe("DayPage exercise notes", () => {
 
     expect(await screen.findByRole("button", { name: "Add exercise note" })).toBeInTheDocument();
     expect(api.addDayExercise).toHaveBeenCalledWith("2026-09-17", exercise.id);
+    expect(screen.getByText("No sets recorded")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Save set" })).not.toBeInTheDocument();
+    expect(api.prefill).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Add set" }));
     expect(await screen.findByRole("checkbox", { name: "Save set" })).not.toBeChecked();
+    await waitFor(() => expect(screen.getByLabelText("Reps", { exact: true })).toHaveValue(12));
+  });
+
+  it("keeps planned sets unavailable while viewing offline", async () => {
+    vi.mocked(api.day).mockResolvedValue({
+      date: "2026-09-16",
+      sections: [{ exercise, displayOrder: 1, total: 0, sets: [] }],
+    });
+    render(<DayPage day="2026-09-16" today="2026-09-17" viewingOffline onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+    expect(await screen.findByText("No sets recorded")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add set" })).toBeDisabled();
+    expect(screen.queryByRole("checkbox", { name: "Save set" })).not.toBeInTheDocument();
   });
 
   it("opens the add menu with keyboard navigation and restores focus on Escape", async () => {
@@ -274,4 +292,69 @@ describe("DayPage exercise notes", () => {
     expect(screen.queryByText("Push-ups")).not.toBeInTheDocument();
     expect(screen.queryByText("Loading sets…")).not.toBeInTheDocument();
   });
+
+  it("keeps exercise cards mounted while refreshed data is pending", async () => {
+    const refresh = deferred<DayData>();
+    vi.mocked(api.day).mockResolvedValueOnce({ date: "2026-09-17", sections: [{ exercise, displayOrder: 1, total: 10, sets: [] }] }).mockReturnValueOnce(refresh.promise);
+    render(<DayPage day="2026-09-17" today="2026-09-17" onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+
+    const card = await screen.findByRole("heading", { name: "Push-ups" });
+    const cardElement = card.closest(".exercise-card");
+    await act(async () => { window.dispatchEvent(new Event("rostam-workout-refresh")); });
+
+    expect(screen.getByRole("heading", { name: "Push-ups" }).closest(".exercise-card")).toBe(cardElement);
+    expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
+    await act(async () => {
+      refresh.resolve({ date: "2026-09-17", sections: [{ exercise: { ...exercise, name: "Updated push-ups" }, displayOrder: 1, total: 15, sets: [] }] });
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("heading", { name: "Updated push-ups" })).toBeInTheDocument();
+  });
+
+  it("keeps an empty day visible during refresh and lets a failed refresh retry", async () => {
+    const refresh = deferred<DayData>();
+    const retry = deferred<DayData>();
+    vi.mocked(api.day).mockResolvedValueOnce({ date: "2026-09-17", sections: [] })
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(retry.promise);
+    const user = userEvent.setup();
+    render(<DayPage day="2026-09-17" today="2026-09-17" onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+
+    expect(await screen.findByText("No activity recorded")).toBeInTheDocument();
+    await act(async () => { window.dispatchEvent(new Event("rostam-workout-refresh")); });
+    expect(screen.getByText("No activity recorded")).toBeInTheDocument();
+    expect(screen.queryByText("Refreshing…")).not.toBeInTheDocument();
+    await act(async () => { refresh.reject(new Error("Refresh failed")); await Promise.resolve(); });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Refresh failed");
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => {
+      retry.resolve({ date: "2026-09-17", sections: [{ exercise, displayOrder: 1, total: 0, sets: [] }] });
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("heading", { name: "Push-ups" })).toBeInTheDocument();
+  });
+});
+
+it("keeps a set draft when switching cards is cancelled", async () => {
+  const user = userEvent.setup();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  vi.mocked(api.config).mockResolvedValue({ today: "2026-09-17", timezone: "Europe/Warsaw", version: "1" });
+  vi.mocked(api.prefill).mockResolvedValue({ source: "defaults", time: null, repetitions: null, durationMinutes: null, durationSeconds: null, holdMinutes: null, holdSeconds: null, resistanceKind: "bodyweight", weightKg: null });
+  vi.mocked(api.day).mockResolvedValue({
+    date: "2026-09-17",
+    sections: [exercise, { ...exercise, id: 4, name: "Squats" }].map((item, index) => ({
+      exercise: item, displayOrder: index + 1, total: 0, sets: [],
+    })),
+  });
+  render(<DayPage day="2026-09-17" today="2026-09-17" onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+  const buttons = await screen.findAllByRole("button", { name: "Add set" });
+  await user.click(buttons[0]);
+  const reps = await screen.findByLabelText("Reps", { exact: true });
+  await user.type(reps, "8");
+  await user.click(screen.getByRole("button", { name: "Add set" }));
+  expect(confirm).toHaveBeenCalled();
+  expect(reps).toHaveValue(8);
+  confirm.mockRestore();
 });

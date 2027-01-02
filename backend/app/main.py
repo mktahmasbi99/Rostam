@@ -9,10 +9,12 @@ from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 from .config import load_settings
@@ -24,7 +26,6 @@ from .database import (
     RostamDatabase,
     WorkoutSetConflict,
 )
-from .offline import snapshot_records
 from .schemas import (
     ActivityCreate,
     ActivityDelete,
@@ -45,15 +46,19 @@ from .schemas import (
     RotationActivation,
     RotationMembers,
     RotationName,
+    RotationSkip,
     SetWrite,
     SupplementIntakeWrite,
+    SupplementProduct,
     SupplementRatingWrite,
+    SupplementResume,
     SupplementStockWrite,
     SupplementWrite,
     WorkoutDelete,
     WorkoutExerciseAdd,
     WorkoutOrder,
     WorkoutSetWrite,
+    WorkoutUpdate,
     WorkoutWrite,
 )
 
@@ -84,7 +89,7 @@ async def lifespan(_: FastAPI):
             await task
 
 
-app = FastAPI(title="Rostam API", version="2.3.0", lifespan=lifespan)
+app = FastAPI(title="Rostam API", version="3.0.0", lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=6)
 
 
@@ -105,6 +110,60 @@ def load_hashed_assets(directory: Path) -> frozenset[str]:
     return frozenset(
         f"/{name}" for name in files if re.search(r"-[a-zA-Z0-9_-]{8,}\.", Path(name).name)
     )
+
+
+class UploadBodyLimit:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        if not headers.get(b"content-type", b"").lower().startswith(b"multipart/form-data"):
+            return await self.app(scope, receive, send)
+        limit = 110 * 1024 * 1024
+        try:
+            length = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            length = limit + 1
+        if length > limit:
+            return await JSONResponse({"detail": "Upload is too large."}, status_code=413)(
+                scope, receive, send
+            )
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise HTTPException(413, "Upload is too large.")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(UploadBodyLimit)
+
+
+@app.middleware("http")
+async def protect_browser_writes(request: Request, call_next):
+    if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"detail": "Cross-site writes are forbidden."}, status_code=403)
+        if origin:
+            try:
+                parsed = urlsplit(origin)
+            except ValueError:
+                return JSONResponse({"detail": "Invalid origin."}, status_code=403)
+            # A trusted proxy may terminate HTTPS before forwarding to the app.
+            if parsed.scheme not in {"http", "https"} or parsed.netloc != request.url.netloc:
+                return JSONResponse(
+                    {"detail": "Cross-origin writes are forbidden."}, status_code=403
+                )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -149,34 +208,6 @@ def config() -> dict[str, str]:
         "version": app.version,
         "ledgerGeneration": database.ledger_generation(),
     }
-
-
-@app.get("/api/offline/snapshot")
-def download_offline_snapshot() -> StreamingResponse:
-    # Spool the export so slow downloads do not hold the database read lock.
-    export = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)  # noqa: SIM115
-    try:
-        for record in snapshot_records(database, config):
-            export.write(record)
-        size = export.tell()
-        export.seek(0)
-    except BaseException:
-        export.close()
-        raise
-
-    def chunks():
-        with export:
-            yield from iter(lambda: export.read(64 * 1024), b"")
-
-    return StreamingResponse(
-        chunks(),
-        media_type="application/x-ndjson",
-        headers={
-            "Content-Length": str(size),
-            "X-Rostam-Snapshot-Bytes": str(size),
-            "Cache-Control": "no-store",
-        },
-    )
 
 
 @app.get("/api/profile")
@@ -233,12 +264,12 @@ def remove_day_exercise(day: str, exercise_id: int) -> None:
     database.remove_day_exercise(day, exercise_id)
 
 
-@app.get("/api/supplements")
+@app.get("/api/supplements", response_model=list[SupplementProduct])
 def list_supplements() -> list[dict]:
     return database.list_supplements()
 
 
-@app.post("/api/supplements", status_code=201)
+@app.post("/api/supplements", status_code=201, response_model=SupplementProduct)
 def create_supplement(payload: SupplementWrite) -> dict:
     return database.save_supplement(payload)
 
@@ -248,9 +279,36 @@ def supplement_history(product_id: int) -> dict:
     return database.supplement_history(product_id)
 
 
-@app.put("/api/supplements/{product_id}")
+@app.put("/api/supplements/{product_id}", response_model=SupplementProduct)
 def update_supplement(product_id: int, payload: SupplementWrite) -> dict:
     return database.save_supplement(payload, product_id)
+
+
+@app.put("/api/supplements/{product_id}/photo", response_model=SupplementProduct)
+async def upload_supplement_photo(product_id: int, file: UploadFile = File()):  # noqa: B008
+    try:
+        source = bytearray()
+        while chunk := await file.read(1024 * 1024):
+            if len(source) + len(chunk) > MAX_PHOTO_BYTES:
+                raise DomainError("Each source photo must be 50 MiB or smaller.")
+            source.extend(chunk)
+        return await asyncio.to_thread(database.save_supplement_photo, product_id, bytes(source))
+    finally:
+        await file.close()
+
+
+@app.get("/api/supplements/{product_id}/photo")
+def get_supplement_photo(product_id: int, thumbnail: bool = False) -> Response:
+    return Response(
+        database.supplement_photo(product_id, thumbnail=thumbnail),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.delete("/api/supplements/{product_id}/photo", status_code=204)
+def delete_supplement_photo(product_id: int) -> None:
+    database.delete_supplement_photo(product_id)
 
 
 @app.delete("/api/supplements/{product_id}", status_code=204)
@@ -269,8 +327,8 @@ def archive_supplement(product_id: int) -> None:
 
 
 @app.post("/api/supplements/{product_id}/restore", status_code=204)
-def restore_supplement(product_id: int) -> None:
-    database.archive_supplement(product_id, False)
+def restore_supplement(product_id: int, payload: SupplementResume | None = None) -> None:
+    database.archive_supplement(product_id, False, payload.startDate if payload else None)
 
 
 @app.put("/api/supplements/{product_id}/stock", status_code=204)
@@ -345,6 +403,11 @@ def activity_note_groups() -> list[dict]:
     return database.activity_note_groups()
 
 
+@app.get("/api/activity-reminder")
+def activity_reminder() -> dict:
+    return database.activity_reminder()
+
+
 @app.post("/api/activities/{activity_id}/entries", status_code=201)
 def start_activity_entry(activity_id: int, payload: ActivityStart) -> dict:
     return database.start_activity_entry(activity_id, payload.startedAt)
@@ -353,14 +416,14 @@ def start_activity_entry(activity_id: int, payload: ActivityStart) -> dict:
 @app.patch("/api/activity-entries/{entry_id}")
 def finish_activity_entry(entry_id: int, payload: ActivityFinish) -> dict:
     return database.finish_activity_entry(
-        entry_id, payload.startedAt, payload.endedAt, payload.note
+        entry_id, payload.startedAt, payload.endedAt, payload.note, payload.durationSeconds
     )
 
 
 @app.put("/api/activity-entries/{entry_id}")
 def update_activity_entry(entry_id: int, payload: ActivityUpdate) -> dict:
     return database.update_activity_entry(
-        entry_id, payload.startedAt, payload.endedAt, payload.note
+        entry_id, payload.startedAt, payload.endedAt, payload.note, payload.durationSeconds
     )
 
 
@@ -402,7 +465,7 @@ def get_workout(workout_id: int) -> dict:
 
 
 @app.patch("/api/workouts/{workout_id}")
-def update_workout(workout_id: int, payload: WorkoutWrite) -> dict:
+def update_workout(workout_id: int, payload: WorkoutUpdate) -> dict:
     return database.update_workout(workout_id, payload)
 
 
@@ -610,8 +673,10 @@ def get_prefill(exercise_id: int, day: str, time: str | None = None) -> dict:
 
 
 @app.get("/api/rotations")
-def list_rotations(status: str = Query("active", pattern="^(active|archived|all)$")) -> list[dict]:
-    return database.rotations(status)
+def list_rotations(
+    status: str = Query("active", pattern="^(active|archived|all)$"), day: str | None = None
+) -> list[dict]:
+    return database.rotations(status, day)
 
 
 @app.post("/api/rotations", status_code=201)
@@ -644,26 +709,21 @@ def set_rotation_members(rotation_id: int, payload: RotationMembers) -> dict:
     return database.set_rotation_members(rotation_id, payload.exerciseIds)
 
 
+@app.post("/api/rotations/{rotation_id}/members/{exercise_id}/skip")
+def skip_rotation_member(rotation_id: int, exercise_id: int, payload: RotationSkip) -> dict:
+    return database.skip_rotation_member(
+        rotation_id, exercise_id, payload.day, payload.days, payload.workoutId
+    )
+
+
 @app.post("/api/rotations/{rotation_id}/activate")
 def activate_rotation(rotation_id: int, payload: RotationActivation) -> dict:
-    return database.activate_rotation(
-        rotation_id, payload.firstExerciseId, first_position=payload.firstPosition
-    )
+    return database.activate_rotation(rotation_id)
 
 
 @app.post("/api/rotations/{rotation_id}/deactivate")
 def deactivate_rotation(rotation_id: int) -> dict:
     return database.deactivate_rotation(rotation_id)
-
-
-@app.post("/api/rotations/{rotation_id}/skip-today")
-def skip_rotation_today(rotation_id: int) -> dict:
-    return database.skip_rotation_today(rotation_id)
-
-
-@app.delete("/api/rotations/{rotation_id}/skip-today")
-def undo_rotation_skip(rotation_id: int) -> dict:
-    return database.skip_rotation_today(rotation_id, undo=True)
 
 
 @app.post("/api/days/{day}/exercises/{exercise_id}/sets", status_code=201)
@@ -718,8 +778,8 @@ async def restore_uploaded_backup(
             temporary.flush()
             if size == 0:
                 raise DomainError("Choose a SQLite backup file to restore.")
-            return database.restore_path(
-                path, confirmation, source=file.filename or "uploaded backup"
+            return await asyncio.to_thread(
+                database.restore_path, path, confirmation, source=file.filename or "uploaded backup"
             )
     finally:
         await file.close()
@@ -759,8 +819,8 @@ async def import_legacy_database(
             temporary.flush()
             if size == 0:
                 raise DomainError("Choose a legacy SQLite file to import.")
-            return database.import_path(
-                path, confirmation, source=file.filename or "legacy database"
+            return await asyncio.to_thread(
+                database.import_path, path, confirmation, source=file.filename or "legacy database"
             )
     finally:
         await file.close()

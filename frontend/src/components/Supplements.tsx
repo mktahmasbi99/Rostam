@@ -1,12 +1,12 @@
 import { OfflineBrowsingContext } from "./dialogContext";
 import { ChevronRight, File, FileText, NotebookPen, Pencil, Plus } from "lucide-react";
-import { useContext, useCallback, useEffect, useState, type ReactNode } from "react";
+import { useContext, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import type { SupplementCard, SupplementHistory, SupplementIntake, SupplementProduct } from "../lib/types";
 import { workoutLocalTime } from "../lib/workoutTime";
 import { Modal } from "./Modal";
 import { ReadState } from "./ReadState";
-import { SupplementForm, SupplementIntakeForm, SupplementNoteForm, SupplementProductForm, SupplementRatingForm, SupplementStockForm } from "./SupplementForms";
+import { SupplementForm, SupplementIntakeForm, SupplementNoteForm, SupplementProductForm, SupplementRatingForm, SupplementResumeForm, SupplementStockForm } from "./SupplementForms";
 
 interface DayContext {
   day: string;
@@ -49,6 +49,85 @@ function productLabel(product: SupplementProduct) {
   return [product.brand, `${product.amountPerUnit} ${product.amountUnit} per intake unit`].filter(Boolean).join(" · ");
 }
 
+function SupplementPhoto({ product, large = false }: { product: SupplementProduct; large?: boolean }) {
+  if (!product.photoRevision) return null;
+  const query = new URLSearchParams({ revision: product.photoRevision, thumbnail: String(!large) });
+  return <img className={large ? "supplement-photo-large" : "supplement-photo-thumb"}
+    src={`/api/supplements/${product.id}/photo?${query}`}
+    alt={large ? `${product.name} bottle` : ""} loading={large ? "eager" : "lazy"} />;
+}
+
+function SupplementPhotoEditor({ product, onClose, onSaved }: {
+  product: SupplementProduct; onClose: () => void; onSaved: () => void;
+}) {
+  const camera = useRef<HTMLInputElement>(null);
+  const gallery = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
+
+  function choose(selected?: File) {
+    if (!selected) return;
+    if (selected.size > 50 * 1024 * 1024) {
+      setError("Each source photo must be 50 MiB or smaller.");
+      return;
+    }
+    setError("");
+    setFile(selected);
+    setPreview(URL.createObjectURL(selected));
+  }
+
+  async function save(remove = false) {
+    if (saving || (!remove && !file)) return;
+    setSaving(true);
+    setError("");
+    try {
+      if (remove) await api.deleteSupplementPhoto(product.id);
+      else if (file) await api.uploadSupplementPhoto(product.id, file);
+      onSaved();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not save the photo.");
+      setSaving(false);
+    }
+  }
+
+  return <Modal title="Supplement photo" onClose={() => { if (!saving) onClose(); }}>
+    <div className="supplement-stack" data-update-dirty-label={file ? "Supplement photo" : undefined}>
+      <input ref={camera} type="file" accept="image/*" capture="environment" hidden
+        onChange={(event) => { choose(event.target.files?.[0]); event.target.value = ""; }} />
+      <input ref={gallery} type="file" accept="image/*" hidden
+        onChange={(event) => { choose(event.target.files?.[0]); event.target.value = ""; }} />
+      {preview ? <img className="supplement-photo-large" src={preview} alt="Photo preview" />
+        : product.photoRevision ? <SupplementPhoto product={product} large /> : <p>No photo saved.</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="supplement-actions">
+        <button disabled={saving} onClick={() => camera.current?.click()}>Take photo</button>
+        <button disabled={saving} onClick={() => gallery.current?.click()}>Choose from gallery</button>
+        {file && <>
+          <button disabled={saving} onClick={() => { setFile(null); setPreview(""); setError(""); }}>Cancel preview</button>
+          <button className="primary" disabled={saving} onClick={() => void save()}>{saving ? "Saving…" : "Save photo"}</button>
+        </>}
+        {!file && product.photoRevision && <button className="danger" disabled={saving} onClick={() => { setError(""); setConfirmRemove(true); }}>Remove photo</button>}
+        <button disabled={saving} onClick={onClose}>Close</button>
+      </div>
+    </div>
+    {confirmRemove && <Modal title="Remove photo?" onClose={() => { if (!saving) setConfirmRemove(false); }}>
+      <div className="supplement-stack">
+        <p>Remove the saved photo for {product.name}?</p>
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="supplement-actions">
+          <button disabled={saving} onClick={() => setConfirmRemove(false)}>Cancel</button>
+          <button className="danger" disabled={saving} onClick={() => void save(true)}>{saving ? "Removing…" : "Remove photo"}</button>
+        </div>
+      </div>
+    </Modal>}
+  </Modal>;
+}
+
 export function Supplements({ cards, ...context }: DayContext & { cards: SupplementCard[] }) {
   const browsingOffline = useContext(OfflineBrowsingContext);
   const [selected, setSelected] = useState<{ card: SupplementCard; view: "details" | "intake" | "note" } | null>(null);
@@ -64,6 +143,7 @@ export function Supplements({ cards, ...context }: DayContext & { cards: Supplem
         <button className="supplement-card-open" onClick={() => setSelected({ card, view: "details" })} aria-label={`View ${card.name} details`} />
         <div className="supplement-card-heading">
           <div className="supplement-name">
+            <SupplementPhoto product={card} />
             <strong>{card.name}</strong><ChevronRight aria-hidden="true" />
           </div>
           <div className="journal-actions">
@@ -74,7 +154,7 @@ export function Supplements({ cards, ...context }: DayContext & { cards: Supplem
           </div>
           <button className="icon-button" disabled={browsingOffline} aria-label={`Log ${card.name} intake`} title="Log intake" onClick={() => setSelected({ card, view: "intake" })}><Plus /></button>
         </div>
-        <small>{productLabel(card)}{card.archived && " · Archived"}</small>
+        <small>{productLabel(card)}{!card.scheduled && " · Outside schedule"}</small>
         <div className="supplement-card-total">
           <strong>{card.quantity}{card.dailyTarget && ` / ${card.dailyTarget}`} {card.unit}</strong>
           {card.due && <span className="supplement-due">Due</span>}
@@ -103,21 +183,34 @@ export function SupplementLibrary({ onClose, ...context }: DayContext & { onClos
       <button className="primary" disabled={browsingOffline} onClick={() => setAdding(true)}><Plus aria-hidden="true" />Add supplement</button>
       {status}
       {data?.length === 0 && <p>No supplements yet.</p>}
-      {data?.map((product) => <button className="supplement-library-row" key={product.id} onClick={() => setSelected(product)}>
+      {data && <>
+      <h3>Active</h3>
+      {!data.some((product) => !product.archived) && <p>No active supplements.</p>}
+      {data.filter((product) => !product.archived).map((product) => <button className="supplement-library-row" key={product.id} onClick={() => setSelected(product)}>
+        <SupplementPhoto product={product} />
         <span>
           <strong>{product.name}</strong>
           <small>{productLabel(product)}</small>
-          {product.archived && <small>Archived</small>}
         </span>
         <ChevronRight aria-hidden="true" />
       </button>)}
+      {data.some((product) => product.archived) && <details className="archived-activity-results">
+        <summary>Inactive</summary>
+        <div>{data.filter((product) => product.archived).map((product) =>
+          <button className="supplement-library-row" key={product.id} onClick={() => setSelected(product)}>
+            <SupplementPhoto product={product} />
+            <span><strong>{product.name}</strong><small>{productLabel(product)}</small></span>
+            <ChevronRight aria-hidden="true" />
+          </button>)}</div>
+      </details>}
+      </>}
     </div>
     {adding && <SupplementProductForm today={context.today} onClose={() => setAdding(false)} onSaved={() => { setAdding(false); changed(); }} />}
     {selected && <SupplementDetails {...context} product={selected} onClose={() => setSelected(null)} onChanged={changed} />}
   </Modal>;
 }
 
-type DetailEditor = { kind: "intake"; intake?: SupplementIntake } | { kind: "product" | "rating" | "stock" | "restore" };
+type DetailEditor = { kind: "intake"; intake?: SupplementIntake } | { kind: "product" | "rating" | "stock" | "stop" | "restore" | "photo" };
 
 function SupplementDetails({ product: initialProduct, onClose, ...context }: DayContext & {
   product: SupplementProduct;
@@ -146,10 +239,14 @@ function SupplementDetails({ product: initialProduct, onClose, ...context }: Day
     </>}>
     {status}
     {data && <div className="supplement-stack">
-      <p className="supplement-product-label">{productLabel(product)}{product.archived && " · Archived"}</p>
+      <p className="supplement-product-label">{productLabel(product)}{product.archived && " · Inactive"}</p>
+      <SupplementPhoto product={product} large />
       <div className="supplement-actions">
+        <button disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: "photo" })}>{product.photoRevision ? "Manage photo" : "Add photo"}</button>
         <button className="primary" disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: "intake" })}><Plus aria-hidden="true" />Log intake</button>
-        {product.archived && <button disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: "restore" })}>Restore supplement</button>}
+        <button disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: product.archived ? "restore" : "stop" })}>
+          {product.archived ? "Resume taking" : "Stop taking"}
+        </button>
       </div>
       <div className="supplement-card-heading">
         <p>Rating · {product.rating === null ? "Unrated" : `${product.rating} / 5 stars`}</p>
@@ -192,10 +289,12 @@ function SupplementDetails({ product: initialProduct, onClose, ...context }: Day
     {editor?.kind === "intake" && <SupplementIntakeForm {...context} {...actions} product={product} intake={editor.intake} />}
     {editor?.kind === "product" && <SupplementProductForm {...actions} today={context.today} product={product} onDeleted={() => { onClose(); context.onChanged(); }} />}
     {editor?.kind === "rating" && <SupplementRatingForm {...actions} product={product} />}
+    {editor?.kind === "photo" && <SupplementPhotoEditor product={product} {...actions} />}
     {editor?.kind === "stock" && data && <SupplementStockForm {...context} {...actions} product={product} stock={data.stock} />}
-    {editor?.kind === "restore" && <SupplementForm {...actions} title="Restore supplement" saveLabel="Restore supplement" save={() => api.restoreSupplement(product.id)}>
-      <p>Restore {product.name} to its schedule?</p>
+    {editor?.kind === "stop" && <SupplementForm {...actions} title="Stop taking?" saveLabel="Stop taking" save={() => api.archiveSupplement(product.id)}>
+      <p>Stop taking {product.name} today? Automatic cards and reminders will stop. Your past schedule, intakes, notes, photos, rating, stock and product details will be preserved.</p>
     </SupplementForm>}
+    {editor?.kind === "restore" && <SupplementResumeForm {...actions} product={product} today={context.today} />}
     {notebookOpen && data && <SupplementNotebook product={product} notes={data.notes} {...context} status={status} blocked={blocked} onClose={() => setNotebookOpen(false)} onChanged={changed} />}
   </Modal>;
 }

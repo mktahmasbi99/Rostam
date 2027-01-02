@@ -4,6 +4,8 @@ type Listener = () => void;
 const listeners = new Set<Listener>();
 let reachability: ServerReachability = "unknown";
 let writeOutcomeUncertain = false;
+let nextObservation = 0;
+let latestObservation = 0;
 
 export function getServerReachability(): ServerReachability { return reachability; }
 
@@ -20,7 +22,16 @@ export function reportUncertainWrite(): void {
   listeners.forEach((listener) => listener());
 }
 
-export function reportServerReachability(next: Exclude<ServerReachability, "unknown">): void {
+export function startReachabilityObservation(): number {
+  return ++nextObservation;
+}
+
+export function reportServerReachability(
+  next: Exclude<ServerReachability, "unknown">,
+  observation = startReachabilityObservation(),
+): void {
+  if (observation < latestObservation) return;
+  latestObservation = observation;
   if (reachability === next) return;
   reachability = next;
   listeners.forEach((listener) => listener());

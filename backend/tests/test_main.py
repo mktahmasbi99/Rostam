@@ -42,7 +42,7 @@ def test_day_exercise_endpoints_persist_empty_cards_without_counting_them(databa
     assert client.get(f"/api/days/{day}").json()["sections"][0]["sets"] == [saved.json()]
 
 
-def test_rotation_endpoints_manage_members_and_skip(database, monkeypatch):
+def test_rotation_endpoints_manage_members_and_activate(database, monkeypatch):
     monkeypatch.setattr(main, "database", database)
     client = TestClient(main.app)
     exercise_ids = [item["id"] for item in database.list_exercises("active", "", None)[:2]]
@@ -55,22 +55,38 @@ def test_rotation_endpoints_manage_members_and_skip(database, monkeypatch):
         ).status_code
         == 200
     )
-    assert (
-        client.post(
-            f"/api/rotations/{rotation_id}/activate", json={"firstExerciseId": exercise_ids[0]}
-        ).json()["dueExerciseId"]
-        == exercise_ids[0]
-    )
-    assert (
-        client.post(f"/api/rotations/{rotation_id}/skip-today").json()["resolvedToday"] == "skipped"
-    )
-    assert client.delete(f"/api/rotations/{rotation_id}/skip-today").json()["resolvedToday"] is None
+    activated = client.post(f"/api/rotations/{rotation_id}/activate", json={})
+    assert activated.json()["active"] is True
+    assert "dueExerciseId" not in activated.json()
     assert (
         client.patch(f"/api/rotations/{rotation_id}", json={"name": "Evening"}).json()["name"]
         == "Evening"
     )
     assert client.post(f"/api/rotations/{rotation_id}/deactivate").json()["active"] is False
     assert client.delete(f"/api/rotations/{rotation_id}").status_code == 204
+
+
+def test_rotation_skip_endpoint_validates_and_rejects_stale_client(database, monkeypatch):
+    monkeypatch.setattr(main, "database", database)
+    client = TestClient(main.app)
+    ids = [item["id"] for item in database.list_exercises("active", "", None)[:2]]
+    rotation = client.post("/api/rotations", json={"name": "Skip"}).json()
+    client.put(f"/api/rotations/{rotation['id']}/members", json={"exerciseIds": ids})
+    client.post(f"/api/rotations/{rotation['id']}/activate", json={})
+    payload = {"day": database.today().isoformat(), "days": 1}
+    url = f"/api/rotations/{rotation['id']}/members/{ids[0]}/skip"
+
+    assert client.post(url, json={**payload, "days": 0}).status_code == 422
+    assert client.post(url, json={**payload, "days": 1.5}).status_code == 422
+    saved = client.post(url, json=payload)
+    assert saved.status_code == 200
+    skipped = next(
+        member for member in saved.json()["members"] if member["exercise"]["id"] == ids[0]
+    )
+    assert skipped["skippedUntil"] == (database.today() + timedelta(days=1)).isoformat()
+    stale = client.post(url, json=payload)
+    assert stale.status_code == 409
+    assert "confirm the new choice" in stale.json()["detail"]
 
 
 def test_rotation_archive_endpoints(database, monkeypatch):
@@ -86,7 +102,40 @@ def test_rotation_archive_endpoints(database, monkeypatch):
     assert client.get("/api/rotations").json()[0]["id"] == rotation_id
 
 
-def test_rotation_api_accepts_repeats_and_recommends_daily_history(database, monkeypatch):
+def test_rotation_list_uses_requested_day_and_keeps_paused_member(database, monkeypatch):
+    monkeypatch.setattr(main, "database", database)
+    client = TestClient(main.app)
+    exercise = next(item for item in database.list_exercises("active", "Push-ups", None))
+    rotation_id = client.post("/api/rotations", json={"name": "History"}).json()["id"]
+    client.put(f"/api/rotations/{rotation_id}/members", json={"exerciseIds": [exercise["id"]]})
+    database.update_recommendation_pause(exercise["id"], "forever")
+    last_day = database.today() - timedelta(days=2)
+    database.add_set(
+        exercise["id"],
+        last_day.isoformat(),
+        SimpleNamespace(
+            time="08:00",
+            repetitions=5,
+            durationMinutes=None,
+            durationSeconds=None,
+            holdMinutes=None,
+            holdSeconds=None,
+            resistanceKind="bodyweight",
+            weightKg=None,
+            enrollInRotation=None,
+        ),
+    )
+
+    before = client.get(f"/api/rotations?day={last_day - timedelta(days=1)}").json()[0]["members"][
+        0
+    ]
+    current = client.get("/api/rotations").json()[0]["members"][0]
+    assert before["lastDoneDate"] is None
+    assert current["lastDoneDate"] == last_day.isoformat()
+    assert current["paused"] is True
+
+
+def test_rotation_api_deduplicates_members_and_recommends_daily_history(database, monkeypatch):
     monkeypatch.setattr(main, "database", database)
     client = TestClient(main.app)
     exercise_id = next(item["id"] for item in database.list_exercises("active", "Squats", None))
@@ -96,9 +145,13 @@ def test_rotation_api_accepts_repeats_and_recommends_daily_history(database, mon
         json={"exerciseIds": [exercise_id, exercise_id]},
     )
     assert saved.status_code == 200
-    assert [item["position"] for item in saved.json()["members"]] == [0, 1]
-    activated = client.post(f"/api/rotations/{rotation_id}/activate", json={"firstPosition": 1})
-    assert activated.json()["duePosition"] == 1
+    assert [item["position"] for item in saved.json()["members"]] == [0]
+    activated = client.post(f"/api/rotations/{rotation_id}/activate", json={})
+    assert activated.json()["active"] is True
+    selected_day = (database.today() - timedelta(days=3)).isoformat()
+    response = client.get(f"/api/rotations?day={selected_day}")
+    assert response.status_code == 200
+    assert client.get("/api/rotations").json()[0]["members"][0]["lastDoneDate"] is None
 
     day = database.today().isoformat()
     payload = SimpleNamespace(
@@ -374,13 +427,10 @@ def test_timed_activity_entries_allow_repeats_and_keep_notes_in_order(database, 
         ).status_code
         == 200
     )
-    assert (
-        client.post(
-            f"/api/activities/{activity['id']}/entries",
-            json={"startedAt": "2026-09-17T23:59:00+02:00"},
-        ).status_code
-        == 400
-    )
+    third = client.post(
+        f"/api/activities/{activity['id']}/entries",
+        json={"startedAt": "2026-09-17T23:59:00+02:00"},
+    ).json()
 
     assert first["endedAt"] is None
     note_saved = client.put(
@@ -392,6 +442,7 @@ def test_timed_activity_entries_allow_repeats_and_keep_notes_in_order(database, 
     assert [entry["id"] for entry in client.get("/api/days/2026-09-17").json()["activities"]] == [
         first["id"],
         second["id"],
+        third["id"],
     ]
     assert client.get("/api/days/2026-09-17").json()["activities"][1]["note"] == (
         "Warm up and guard passing"
@@ -442,7 +493,7 @@ def test_timed_activity_entries_allow_repeats_and_keep_notes_in_order(database, 
     )
 
     day = client.get("/api/days/2026-09-17").json()
-    assert [entry["id"] for entry in day["activities"]] == [first["id"], second["id"]]
+    assert [entry["id"] for entry in day["activities"]] == [first["id"], second["id"], third["id"]]
     note_page = client.get("/api/activity-notes?limit=1").json()
     assert [entry["note"] for entry in note_page["items"]] == ["Arm drags"]
     older_notes = client.get(
@@ -589,3 +640,19 @@ def test_backup_upload_failures_remove_temporary_files(
         asyncio.run(handler(confirmation, upload))
     assert upload.closed
     assert not list(database.path.parent.glob(f"{prefix}*.sqlite3"))
+
+
+def test_rejects_cross_origin_mutations_and_oversized_upload(database, monkeypatch):
+    monkeypatch.setattr(main, "database", database)
+    client = TestClient(main.app)
+    response = client.post("/api/backups/on-demand", headers={"Origin": "https://evil.example"})
+    assert response.status_code == 403
+    response = client.post(
+        "/api/backups/restore-upload",
+        headers={
+            "Content-Type": "multipart/form-data; boundary=x",
+            "Content-Length": str(111 * 1024 * 1024),
+        },
+        content=b"",
+    )
+    assert response.status_code == 413

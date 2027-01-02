@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
 import type { ActivityEntry } from "../lib/types";
 import { ActivityEntryCard } from "./ActivityEntry";
@@ -29,6 +29,13 @@ const entry: ActivityEntry = {
 
 describe("ActivityEntryCard", () => {
   beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.useRealTimers());
+
+  function freezeAt(instant: string) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(instant));
+    return userEvent.setup();
+  }
 
   it("lets the user delete only this session from its own menu", async () => {
     const user = userEvent.setup();
@@ -118,8 +125,8 @@ describe("ActivityEntryCard", () => {
     expect(onChanged).toHaveBeenCalledOnce();
   });
 
-  it("reviews and saves editable start and end times when stopping", async () => {
-    const user = userEvent.setup();
+  it("suggests thirty minutes after stopping and saves it when requested", async () => {
+    const user = freezeAt("2026-10-19T17:00:00Z");
     const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
     vi.mocked(api.finishActivity).mockResolvedValue(entry);
 
@@ -127,26 +134,67 @@ describe("ActivityEntryCard", () => {
     await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
 
     expect(screen.getByRole("heading", { name: "Finish BJJ – No Gi" })).toBeInTheDocument();
+    expect(screen.getByLabelText("End time")).toHaveTextContent("19:30:00");
     expect(screen.queryByLabelText("Activity note")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start time" })).toHaveTextContent("17:45");
-    expect(screen.getByRole("button", { name: "End time" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Start time")).toHaveTextContent("17:45:00");
+    expect(screen.getAllByRole("button", { name: "End time" })).toHaveLength(2);
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Discard" })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Start time" }));
-    const startHour = screen.getByRole("spinbutton", { name: "Hour" });
-    await user.click(startHour);
+    await user.click(screen.getByRole("button", { name: "Save session" }));
+    await waitFor(() => expect(api.finishActivity).toHaveBeenCalled());
+    expect(api.finishActivity).toHaveBeenCalledWith(entry.id, { startedAt: "2026-10-19T17:45:00", endedAt: "2026-10-19T19:30:00", note: entry.note });
+  });
+
+  it("saves an edited end time", async () => {
+    const user = freezeAt("2026-10-19T17:00:00Z");
+    const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
+    vi.mocked(api.finishActivity).mockResolvedValue(entry);
+    render(<ActivityEntryCard entry={activeEntry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
+    await user.click(screen.getByLabelText("End time"));
+    await user.click(screen.getByRole("spinbutton", { name: "Minute" }));
     await user.keyboard("{ArrowUp}");
     await user.click(screen.getByRole("button", { name: "Set time" }));
     await user.click(screen.getByRole("button", { name: "Save session" }));
     await waitFor(() => expect(api.finishActivity).toHaveBeenCalled());
-    expect(api.finishActivity).toHaveBeenCalledWith(entry.id, "2026-10-19T18:45", expect.stringMatching(/^2026-10-19T\d{2}:\d{2}$/), entry.note);
+    expect(api.finishActivity).toHaveBeenCalledWith(entry.id, { startedAt: "2026-10-19T17:45:00", endedAt: "2026-10-19T19:31:00", note: entry.note });
+  });
+
+  it("suggests the next date when thirty minutes crosses midnight", async () => {
+    const user = freezeAt("2026-10-19T21:45:00Z");
+    const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
+    render(<ActivityEntryCard entry={activeEntry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
+    expect(screen.getByLabelText("End time")).toHaveTextContent("23:59:59");
+    expect(api.finishActivity).not.toHaveBeenCalled();
+  });
+
+  it("saves a duration of five minutes and thirty seconds", async () => {
+    const user = freezeAt("2026-10-19T17:00:00Z");
+    const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
+    vi.mocked(api.finishActivity).mockResolvedValue(entry);
+    render(<ActivityEntryCard entry={activeEntry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
+    await user.click(screen.getByRole("button", { name: "Duration" }));
+    await user.click(screen.getByLabelText("Duration"));
+    await user.click(screen.getByRole("spinbutton", { name: "Minute" }));
+    for (let index = 0; index < 5; index += 1) await user.keyboard("{ArrowUp}");
+    await user.click(screen.getByRole("spinbutton", { name: "Second" }));
+    for (let index = 0; index < 30; index += 1) await user.keyboard("{ArrowUp}");
+    await user.click(screen.getByRole("button", { name: "Set time" }));
+    await user.click(screen.getByRole("button", { name: "Save session" }));
+    await waitFor(() => expect(api.finishActivity).toHaveBeenCalledWith(entry.id, {
+      startedAt: "2026-10-19T17:45:00", durationSeconds: 330, note: entry.note,
+    }));
   });
 
   it("leaves the activity running when stopping is cancelled", async () => {
-    const user = userEvent.setup();
+    const user = freezeAt("2026-10-19T17:00:00Z");
     const activeEntry = { ...entry, startedAt: "2020-10-19T17:45:00+02:00", endedAt: null, durationSeconds: null };
     render(<ActivityEntryCard entry={activeEntry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
-    expect(document.querySelector(".activity-entry-time")).toHaveTextContent("17:45 – In progress");
+    expect(document.querySelector(".activity-entry-time")).toHaveTextContent("17:45:00 – In progress");
     await user.click(await screen.findByRole("button", { name: "Stop BJJ – No Gi" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
 
@@ -158,13 +206,13 @@ describe("ActivityEntryCard", () => {
   it("opens the time editor from the displayed session time", async () => {
     const user = userEvent.setup();
     render(<ActivityEntryCard entry={entry} timezone="Europe/Warsaw" onChanged={vi.fn()} />);
-    expect(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" })).toHaveTextContent("17:45–18:45");
+    expect(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" })).toHaveTextContent("17:45:00–18:45:00");
     await user.click(screen.getByRole("button", { name: "Edit time for BJJ – No Gi" }));
 
-    expect(screen.getByRole("heading", { name: "Edit BJJ – No Gi" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Start time" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "End time" })).toBeInTheDocument();
-    expect(screen.queryByLabelText("Activity note")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Edit session · BJJ – No Gi" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Start time")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "End time" })).toHaveLength(2);
+    expect(screen.getByLabelText("Activity note")).toHaveValue(entry.note);
   });
 
   it("renames the shared activity definition from the session actions menu", async () => {

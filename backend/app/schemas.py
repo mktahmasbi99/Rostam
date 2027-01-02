@@ -4,7 +4,7 @@ from datetime import date
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 MeasurementType = Literal["repetitions", "duration", "timed_repetitions"]
 ResistanceKind = Literal["bodyweight", "external"]
@@ -94,6 +94,28 @@ class SupplementWrite(BaseModel):
     rating: int | None = Field(default=None, ge=1, le=5)
 
 
+class SupplementProduct(BaseModel):
+    id: int
+    name: str
+    brand: str
+    form: str
+    unit: str
+    amountPerUnit: str
+    amountUnit: str
+    dailyTarget: str | None
+    intervalDays: int
+    startDate: str
+    rating: int | None
+    archived: bool
+    photoRevision: str | None
+
+
+class SupplementResume(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    startDate: date | None = None
+
+
 class SupplementStockWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -121,10 +143,6 @@ class DeleteConfirmation(BaseModel):
 
 
 class RestoreConfirmation(BaseModel):
-    confirmation: str
-
-
-class ImportConfirmation(BaseModel):
     confirmation: str
 
 
@@ -177,9 +195,16 @@ class RotationMembers(BaseModel):
     exerciseIds: list[int]
 
 
+class RotationSkip(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    day: str
+    days: StrictInt = Field(ge=1)
+    workoutId: int | None = None
+
+
 class RotationActivation(BaseModel):
-    firstExerciseId: int | None = None
-    firstPosition: int | None = Field(default=None, ge=0)
+    model_config = ConfigDict(extra="forbid")
 
 
 class ActivityCreate(BaseModel):
@@ -204,16 +229,30 @@ class ActivityFinish(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     startedAt: str
-    endedAt: str
+    endedAt: str | None = None
+    durationSeconds: int | None = Field(default=None, gt=0, strict=True)
     note: str = Field(default="", max_length=20000)
+
+    @model_validator(mode="after")
+    def validate_end(self):
+        if (self.endedAt is None) == (self.durationSeconds is None):
+            raise ValueError("Provide either endedAt or durationSeconds.")
+        return self
 
 
 class ActivityUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     startedAt: str
-    endedAt: str
+    endedAt: str | None = None
+    durationSeconds: int | None = Field(default=None, gt=0, strict=True)
     note: str = Field(default="", max_length=20000)
+
+    @model_validator(mode="after")
+    def validate_end(self):
+        if (self.endedAt is None) == (self.durationSeconds is None):
+            raise ValueError("Provide either endedAt or durationSeconds.")
+        return self
 
 
 class ActivityNoteUpdate(BaseModel):
@@ -228,6 +267,10 @@ class WorkoutWrite(BaseModel):
     name: str | None = Field(default=None, max_length=100)
     startedAt: str | None = None
     endedAt: str | None = None
+
+
+class WorkoutUpdate(WorkoutWrite):
+    moveToDate: str | None = None
 
 
 class WorkoutExerciseAdd(BaseModel):

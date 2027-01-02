@@ -122,7 +122,7 @@ test("adds, retries, edits and deletes a timed-reps set with combined hold entry
     if (path === "/api/exercises/1/prefill") return route.fulfill({ json: prefill });
     if (method === "POST" || method === "PATCH") {
       lastPayload = route.request().postDataJSON();
-      if (failSave) { failSave = false; return route.fulfill({ status: 503, json: { detail: "Please retry this save" } }); }
+      if (failSave) { failSave = false; return route.fulfill({ status: 400, json: { detail: "Please retry this save" } }); }
       sets = [{ ...lastPayload, id: 1, exerciseId: 1, time: "14:17" }];
       return route.fulfill({ json: sets[0] });
     }

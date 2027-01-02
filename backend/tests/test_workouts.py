@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.database import DomainError, RostamDatabase
-from app.schemas import SetWrite, WorkoutWrite
+from app.schemas import SetWrite, WorkoutUpdate, WorkoutWrite
 
 
 @pytest.fixture
@@ -143,27 +143,24 @@ def test_workout_order_membership_archive_and_confirmed_deletion(database, clock
         assert connection.execute("PRAGMA foreign_key_check").fetchone() is None
 
 
-def test_workout_sets_do_not_resolve_rotations_or_satisfy_standalone_completion(database, clock):
+def test_workout_sets_update_rotation_last_done_history(database, clock):
     pushups = exercise(database)
     rotation = database.create_rotation("Daily")
     database.set_rotation_members(rotation["id"], [pushups["id"]])
-    database.activate_rotation(rotation["id"], pushups["id"])
+    database.activate_rotation(rotation["id"])
     workout = workout_with_exercise(database, "2026-10-31T09:00", "2026-10-31T10:00")
     log(database, workout, "2026-10-31T09:15")
-    assert database.rotations()[0]["resolvedToday"] is None
-    assert database.rotations()[0]["members"][0]["lastDoneDate"] is None
+    assert database.rotations()[0]["members"][0]["lastDoneDate"] == "2026-10-31"
     assert database.rotation_recommendations(7) == []
-    # Activation also must not resolve the due exercise using workout history.
-    database.activate_rotation(rotation["id"], pushups["id"])
-    assert database.rotations()[0]["resolvedToday"] is None
+    database.activate_rotation(rotation["id"])
     standalone = database.add_set(
         pushups["id"],
         "2026-10-31",
         SetWrite(time="11:00", repetitions=5, resistanceKind="bodyweight"),
     )
-    assert database.rotations()[0]["resolvedToday"] == "completed"
+    assert database.rotations()[0]["members"][0]["lastDoneDate"] == "2026-10-31"
     database.delete_set(standalone["id"])
-    assert database.rotations()[0]["resolvedToday"] is None
+    assert database.rotations()[0]["members"][0]["lastDoneDate"] == "2026-10-31"
 
 
 def test_workout_calendar_mixed_sources_and_timezone(database, clock):
@@ -210,7 +207,7 @@ def test_workout_api_pagination_validation_and_version(database, clock, monkeypa
 
     monkeypatch.setattr(main, "database", database)
     client = TestClient(main.app)
-    assert client.get("/api/config").json()["version"] == "2.3.0"
+    assert client.get("/api/config").json()["version"] == "3.0.0"
     created = client.post(
         "/api/workouts", json={"startedAt": "2026-10-30T09:00", "endedAt": "2026-10-30T10:00"}
     ).json()
@@ -335,3 +332,32 @@ def test_sync_generation_migrates_older_backups_and_changes_on_each_replacement(
     database.import_path(source, "IMPORT", source="2.1.0.sqlite3")
     assert database.ledger_generation() not in (restored, workout["ledgerGeneration"])
     assert database.workout(workout["id"])["setCount"] == 1
+
+
+def test_move_overnight_workout_preserves_local_set_times_across_dst(database, clock):
+    workout = workout_with_exercise(database, "2026-10-29T23:00", "2026-10-30T01:00")
+    first = log(database, workout, "2026-10-29T23:15:12.123456")
+    second = log(database, workout, "2026-10-30T00:15")
+    moved = database.update_workout(workout["id"], WorkoutUpdate(moveToDate="2026-10-22"))
+    assert moved["startedAt"] == "2026-10-22T21:00:00.000000+00:00"
+    assert moved["endedAt"] == "2026-10-22T23:00:00.000000+00:00"
+    assert database.day("2026-10-29")["workouts"] == []
+    assert database.day("2026-10-30")["workouts"] == []
+    assert database.day("2026-10-23")["workouts"][0]["id"] == workout["id"]
+    assert database.calendar("2026-10")["activeDates"] == ["2026-10-22", "2026-10-23"]
+    sets = moved["exercises"][0]["sets"]
+    assert [item["id"] for item in sets] == [first["id"], second["id"]]
+    assert sets[0]["occurredAt"] == "2026-10-22T21:15:12.123456+00:00"
+
+
+def test_invalid_move_rolls_back_all_sets_and_rejects_active_workout(database, clock):
+    workout = workout_with_exercise(database, "2026-10-29T01:00", "2026-10-29T04:00")
+    log(database, workout, "2026-10-29T01:15")
+    log(database, workout, "2026-10-29T02:15")
+    before = database.workout(workout["id"])
+    with pytest.raises(DomainError, match="ambiguous"):
+        database.update_workout(workout["id"], WorkoutUpdate(moveToDate="2026-10-25"))
+    assert database.workout(workout["id"]) == before
+    active = database.create_workout(WorkoutWrite())
+    with pytest.raises(DomainError, match="Finish"):
+        database.update_workout(active["id"], WorkoutUpdate(moveToDate="2026-10-25"))

@@ -11,7 +11,6 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from io import BytesIO
@@ -78,7 +77,7 @@ SEED_EXERCISES = (
 
 BACKUP_APP_ID = "rostam"
 BACKUP_FORMAT_VERSION = 1
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 22
 MUSCLE_GROUPS = (
     ("abs", "Abs"),
     ("back", "Back"),
@@ -183,18 +182,12 @@ class RostamDatabase:
         self.path = settings.database_path
         self._backup_lock = threading.RLock()
         self._database_lock = threading.RLock()
-        self._snapshot_connection: ContextVar[sqlite3.Connection | None] = ContextVar(
-            "snapshot_connection", default=None
-        )
         self._backup_notifications: list[dict[str, str]] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.migrate()
 
     @contextmanager
     def connect(self, path: Path | None = None) -> Iterator[sqlite3.Connection]:
-        if path is None and (snapshot := self._snapshot_connection.get()) is not None:
-            yield snapshot
-            return
         with self._database_lock:
             connection = sqlite3.connect(path or self.path, timeout=5)
             connection.row_factory = sqlite3.Row
@@ -208,20 +201,31 @@ class RostamDatabase:
             finally:
                 connection.close()
 
-    @contextmanager
-    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
-        with self.connect() as connection:
-            connection.execute("PRAGMA query_only = ON")
-            connection.execute("BEGIN")
-            token = self._snapshot_connection.set(connection)
-            try:
-                yield connection
-            finally:
-                self._snapshot_connection.reset(token)
-
     def migrate(self) -> None:
+        def execute_script(connection: sqlite3.Connection, script: str) -> None:
+            # sqlite3.executescript commits implicitly, which splits migrations on failure.
+            if script.lstrip().startswith("BEGIN"):
+                connection.commit()
+            elif not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
+            statement = ""
+            for character in script:
+                statement += character
+                if character == ";" and sqlite3.complete_statement(statement):
+                    connection.execute(statement)
+                    statement = ""
+
         with self.connect() as connection:
-            connection.executescript(
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone():
+                newest = connection.execute(
+                    "SELECT MAX(version) FROM schema_migrations"
+                ).fetchone()[0]
+                if newest is not None and newest > SCHEMA_VERSION:
+                    raise DomainError("Database schema is newer than this Rostam version.")
+            execute_script(
+                connection,
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version INTEGER PRIMARY KEY,
@@ -302,7 +306,7 @@ class RostamDatabase:
                     created_at TEXT NOT NULL,
                     category TEXT NOT NULL
                 );
-                """
+                """,
             )
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 1").fetchone()
@@ -336,7 +340,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 2").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     ALTER TABLE exercises ADD COLUMN base_name TEXT;
                     ALTER TABLE exercises ADD COLUMN equipment TEXT;
@@ -359,7 +364,7 @@ class RostamDatabase:
                             WHEN default_resistance_kind = 'bodyweight' THEN 1
                             ELSE 0
                         END;
-                    """
+                    """,
                 )
                 special_exercises = (
                     ("overhead press rb", "Overhead Press", "Overhead Press (Resistance Bands)"),
@@ -376,13 +381,18 @@ class RostamDatabase:
                     row = connection.execute(
                         """
                         SELECT id FROM exercises
-                        WHERE normalized_name = ? AND EXISTS(
+                        WHERE normalized_name = ? AND default_equipment = 'resistance_band' AND EXISTS(
                             SELECT 1 FROM exercise_sets WHERE exercise_id = exercises.id
                         )
                         """,
                         (old_normalized,),
                     ).fetchone()
-                    if row is None:
+                    if (
+                        row is None
+                        or connection.execute(
+                            "SELECT 1 FROM exercises WHERE normalized_name = ?", (name.casefold(),)
+                        ).fetchone()
+                    ):
                         continue
                     connection.execute(
                         """
@@ -419,7 +429,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 4").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE daily_notes (
                         entry_date TEXT PRIMARY KEY,
@@ -441,14 +452,15 @@ class RostamDatabase:
                     CREATE INDEX idx_daily_notes_date ON daily_notes(entry_date DESC);
                     CREATE INDEX idx_daily_photos_date_order
                         ON daily_photos(entry_date DESC, display_order ASC);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (4)")
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 5").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE profile_settings (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -466,14 +478,15 @@ class RostamDatabase:
                     );
                     CREATE INDEX idx_body_measurements_date
                         ON body_measurements(entry_date DESC);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (5)")
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 6").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE body_measurements_v6 (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -501,7 +514,7 @@ class RostamDatabase:
                     ALTER TABLE body_measurements_v6 RENAME TO body_measurements;
                     CREATE INDEX idx_body_measurements_date
                         ON body_measurements(entry_date DESC);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (6)")
             if (
@@ -516,7 +529,8 @@ class RostamDatabase:
             ):
                 connection.commit()
                 connection.execute("PRAGMA foreign_keys = OFF")
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE exercises_v8 (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -595,7 +609,7 @@ class RostamDatabase:
                     CREATE INDEX idx_sets_exercise_order
                         ON exercise_sets(exercise_id, occurred_at, created_at, id);
                     CREATE INDEX idx_sets_day ON exercise_sets(entry_date);
-                    """
+                    """,
                 )
                 connection.execute(
                     """
@@ -625,7 +639,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 10").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE IF NOT EXISTS muscle_groups (
                         slug TEXT PRIMARY KEY,
@@ -642,7 +657,7 @@ class RostamDatabase:
                         ON exercise_muscles(exercise_id) WHERE role = 'primary';
                     CREATE INDEX IF NOT EXISTS idx_exercise_muscles_lookup
                         ON exercise_muscles(muscle_slug, role, exercise_id);
-                    """
+                    """,
                 )
                 columns = {
                     row["name"] for row in connection.execute("PRAGMA table_info(exercises)")
@@ -698,7 +713,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 12").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE activities (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -718,7 +734,7 @@ class RostamDatabase:
                     );
                     CREATE INDEX idx_activity_entries_start ON activity_entries(started_at, id);
                     CREATE INDEX idx_activity_entries_activity ON activity_entries(activity_id, started_at);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (12)")
             if (
@@ -739,7 +755,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 14").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE rotations (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -757,9 +774,10 @@ class RostamDatabase:
                         enrolled_date TEXT,
                         enroll_sequence INTEGER,
                         auto_order INTEGER NOT NULL DEFAULT 0,
+                        skipped_until TEXT,
                         PRIMARY KEY (rotation_id, exercise_id)
                     );
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (14)")
             if (
@@ -793,7 +811,9 @@ class RostamDatabase:
                     "enroll_sequence" if "enroll_sequence" in member_columns else "NULL"
                 )
                 auto_order = "auto_order" if "auto_order" in member_columns else "0"
-                connection.executescript(
+                skipped_until = "skipped_until" if "skipped_until" in member_columns else "NULL"
+                execute_script(
+                    connection,
                     f"""
                     DROP TABLE IF EXISTS rotation_members_new;
                     CREATE TABLE rotation_members_new (
@@ -804,18 +824,19 @@ class RostamDatabase:
                         enrolled_date TEXT,
                         enroll_sequence INTEGER,
                         auto_order INTEGER NOT NULL DEFAULT 0,
+                        skipped_until TEXT,
                         UNIQUE (rotation_id, position)
                     );
                     INSERT INTO rotation_members_new(
                         rotation_id, exercise_id, position, enrolled_date,
-                        enroll_sequence, auto_order
+                        enroll_sequence, auto_order, skipped_until
                     ) SELECT rotation_id, exercise_id, position, {enrolled_date},
-                        {enroll_sequence}, {auto_order} FROM rotation_members ORDER BY rotation_id, position;
+                        {enroll_sequence}, {auto_order}, {skipped_until} FROM rotation_members ORDER BY rotation_id, position;
                     DROP TABLE rotation_members;
                     ALTER TABLE rotation_members_new RENAME TO rotation_members;
                     CREATE INDEX idx_rotation_members_exercise
                         ON rotation_members(exercise_id, rotation_id);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (15)")
             if (
@@ -832,7 +853,9 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 17").fetchone()
                 is None
             ):
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     CREATE TABLE workouts (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -856,12 +879,15 @@ class RostamDatabase:
                     CREATE INDEX idx_workouts_started ON workouts(started_at);
                     INSERT INTO schema_migrations(version) VALUES (17);
                     COMMIT;
-                """)
+                """,
+                )
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 18").fetchone()
                 is None
             ):
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     CREATE TABLE supplement_products (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -888,11 +914,14 @@ class RostamDatabase:
                     );
                     INSERT INTO schema_migrations(version) VALUES (18);
                     COMMIT;
-                """)
+                """,
+                )
             if not connection.execute(
                 "SELECT 1 FROM schema_migrations WHERE version = 19"
             ).fetchone():
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     CREATE TABLE workout_sync_generation (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -904,12 +933,80 @@ class RostamDatabase:
                         request TEXT NOT NULL,
                         response TEXT NOT NULL
                     );
-                """)
+                """,
+                )
                 connection.execute(
                     "INSERT INTO workout_sync_generation VALUES (1, ?)", (str(uuid.uuid4()),)
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (19)")
                 connection.commit()
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 20"
+            ).fetchone():
+                member_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(rotation_members)")
+                }
+                if "skipped_until" not in member_columns:
+                    connection.execute("ALTER TABLE rotation_members ADD COLUMN skipped_until TEXT")
+                connection.execute("INSERT INTO schema_migrations(version) VALUES (20)")
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 21"
+            ).fetchone():
+                execute_script(
+                    connection,
+                    """
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE supplement_products ADD COLUMN photo_revision TEXT;
+                    CREATE TABLE supplement_photos (
+                        product_id INTEGER PRIMARY KEY REFERENCES supplement_products(id)
+                            ON DELETE CASCADE,
+                        jpeg BLOB NOT NULL,
+                        thumbnail_jpeg BLOB NOT NULL
+                    );
+                    INSERT INTO schema_migrations(version) VALUES (21);
+                    COMMIT;
+                """,
+                )
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 22"
+            ).fetchone():
+                connection.commit()
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute("""
+                        CREATE TABLE supplement_schedule_periods (
+                            id INTEGER PRIMARY KEY,
+                            product_id INTEGER NOT NULL REFERENCES supplement_products(id)
+                                ON DELETE CASCADE,
+                            start_date TEXT NOT NULL, end_date TEXT,
+                            anchor_date TEXT NOT NULL,
+                            interval_days INTEGER NOT NULL CHECK(interval_days > 0),
+                            daily_target TEXT,
+                            CHECK(end_date IS NULL OR end_date > start_date),
+                            UNIQUE(product_id, start_date)
+                        )
+                    """)
+                    connection.execute("""
+                        CREATE UNIQUE INDEX idx_supplement_open_period
+                        ON supplement_schedule_periods(product_id) WHERE end_date IS NULL
+                    """)
+                    for row in connection.execute("SELECT * FROM supplement_products"):
+                        end = (
+                            self._supplement_date(row["archived_at"])
+                            if row["archived_at"]
+                            else None
+                        )
+                        if end is None or end > row["start_date"]:
+                            self._insert_supplement_period(
+                                connection,
+                                row["id"],
+                                row["start_date"],
+                                end,
+                                row["start_date"],
+                                row["interval_days"],
+                                row["daily_target"],
+                            )
+                    connection.execute("INSERT INTO schema_migrations(version) VALUES (22)")
             connection.execute(
                 """
                 INSERT OR IGNORE INTO backup_metadata(
@@ -1057,6 +1154,38 @@ class RostamDatabase:
             connection.commit()
             return result
 
+    def _move_workout(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, target: date
+    ) -> tuple[str, str]:
+        zone = self.settings.timezone
+        original = datetime.fromisoformat(row["started_at"]).astimezone(zone).date()
+        offset = target - original
+
+        def shift(timestamp: str) -> str:
+            local = datetime.fromisoformat(timestamp).astimezone(zone)
+            try:
+                shifted = self._resolve_local_occurrence(local.date() + offset, local.time())
+                return self._workout_timestamp(shifted.isoformat())
+            except OverflowError as exc:
+                raise DomainError("Workout date is out of range.") from exc
+
+        start = shift(row["started_at"])
+        end = shift(row["ended_at"])
+        sets = connection.execute(
+            "SELECT s.id, s.occurred_at FROM exercise_sets s "
+            "JOIN workout_exercises x ON x.id = s.workout_exercise_id WHERE x.workout_id = ?",
+            (row["id"],),
+        ).fetchall()
+        now = self._utc_now()
+        for item in sets:
+            occurred = shift(item["occurred_at"])
+            day = datetime.fromisoformat(occurred).astimezone(zone).date()
+            connection.execute(
+                "UPDATE exercise_sets SET occurred_at=?, entry_date=?, updated_at=? WHERE id=?",
+                (occurred, day.isoformat(), now, item["id"]),
+            )
+        return start, end
+
     def update_workout(self, workout_id: int, payload, *, finish: bool = False) -> dict:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1069,6 +1198,18 @@ class RostamDatabase:
                 else row["started_at"]
             )
             end = self._workout_timestamp(payload.endedAt) if payload.endedAt else row["ended_at"]
+            target = getattr(payload, "moveToDate", None)
+            if target is not None:
+                if finish or row["ended_at"] is None:
+                    raise DomainError("Finish the workout before moving it.")
+                if payload.startedAt or payload.endedAt:
+                    raise DomainError("Edit workout times separately from moving the workout.")
+                start, end = self._move_workout(connection, row, self._parse_day(target))
+            elif payload.startedAt:
+                zone = self.settings.timezone
+                original = datetime.fromisoformat(row["started_at"]).astimezone(zone)
+                if datetime.fromisoformat(start).astimezone(zone).date() != original.date():
+                    raise DomainError("Use the workout date to move a completed workout.")
             if finish:
                 end = end or self._utc_now()
             self._validate_workout_range(start, end)
@@ -1562,10 +1703,28 @@ class RostamDatabase:
             ) as exc:
                 raise DomainError("Photos must be valid JPEG, PNG, HEIC, or WebP images.") from exc
 
+    def _prune_exercise_images(self, connection: sqlite3.Connection) -> None:
+        # Keep recent uploads available while an exercise editor is still open.
+        connection.execute(
+            "DELETE FROM exercise_images WHERE julianday(created_at) < julianday('now', '-1 day') "
+            "AND NOT EXISTS (SELECT 1 FROM exercises WHERE image_key = exercise_images.image_key)"
+        )
+
+    def _validate_exercise_image(self, connection: sqlite3.Connection, key: str | None) -> None:
+        if (
+            key
+            and key.startswith("custom:")
+            and not connection.execute(
+                "SELECT 1 FROM exercise_images WHERE image_key = ?", (key,)
+            ).fetchone()
+        ):
+            raise DomainError("Custom exercise picture not found.")
+
     def store_exercise_image(self, source: bytes) -> str:
         jpeg, _, _, _ = self._process_photo(source, max_edge=MAX_EXERCISE_IMAGE_EDGE)
         image_key = f"custom:{uuid.uuid4().hex}"
         with self.connect() as connection:
+            self._prune_exercise_images(connection)
             connection.execute(
                 "INSERT INTO exercise_images(image_key, jpeg, created_at) VALUES (?, ?, ?)",
                 (image_key, jpeg, self._utc_now()),
@@ -1928,6 +2087,21 @@ class RostamDatabase:
             ).fetchall()
             return [self._serialize_exercise(row, connection) for row in rows]
 
+    def _last_done_dates(
+        self, connection: sqlite3.Connection, exercise_ids: list[int], day_value: str
+    ) -> dict[int, str]:
+        if not exercise_ids:
+            return {}
+        placeholders = ",".join("?" for _ in exercise_ids)
+        return {
+            row["exercise_id"]: row["last_done_date"]
+            for row in connection.execute(
+                f"SELECT exercise_id, MAX(entry_date) AS last_done_date FROM exercise_sets "
+                f"WHERE exercise_id IN ({placeholders}) AND entry_date <= ? GROUP BY exercise_id",
+                (*exercise_ids, day_value),
+            )
+        }
+
     def exercise_recommendations(
         self,
         day_value: str,
@@ -1956,15 +2130,16 @@ class RostamDatabase:
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT e.*, MAX(s.entry_date) AS last_done_date,
+                SELECT e.*,
                     EXISTS(SELECT 1 FROM exercise_sets h WHERE h.exercise_id = e.id) AS has_history
-                FROM exercises e LEFT JOIN exercise_sets s
-                    ON s.exercise_id = e.id AND s.entry_date <= ?
+                FROM exercises e
                 WHERE e.archived_at IS NULL
                 GROUP BY e.id
-                """,
-                (day_value,),
+                """
             ).fetchall()
+            last_done_dates = self._last_done_dates(
+                connection, [row["id"] for row in rows], day_value
+            )
             items = []
             for row in rows:
                 exercise = self._serialize_exercise(row, connection)
@@ -1986,7 +2161,7 @@ class RostamDatabase:
                 )
                 if paused and not (include_paused or normalized_query):
                     continue
-                last_done = row["last_done_date"]
+                last_done = last_done_dates.get(row["id"])
                 items.append(
                     {
                         "exercise": exercise,
@@ -2121,6 +2296,7 @@ class RostamDatabase:
         now = self._utc_now()
         try:
             with self.connect() as connection:
+                self._validate_exercise_image(connection, payload.imageKey)
                 cursor = connection.execute(
                     """
                     INSERT INTO exercises(
@@ -2160,9 +2336,12 @@ class RostamDatabase:
             raise DomainError("An exercise with this name already exists.") from exc
 
     def update_exercise(self, exercise_id: int, payload) -> dict:
+        fields = getattr(payload, "model_fields_set", set(vars(payload)))
         try:
             with self.connect() as connection:
                 current = self._exercise_row(connection, exercise_id)
+                if "imageKey" in fields:
+                    self._validate_exercise_image(connection, payload.imageKey)
                 base_name, _ = normalize_name(payload.baseName)
                 current_generated_title = exercise_title(
                     current["base_name"], current["equipment"], current["custom_equipment"]
@@ -2187,18 +2366,20 @@ class RostamDatabase:
                         name,
                         normalized,
                         base_name,
-                        payload.imageKey,
+                        payload.imageKey if "imageKey" in fields else current["image_key"],
                         self._utc_now(),
                         exercise_id,
                     ),
                 )
-                if hasattr(payload, "primaryMuscle"):
+                if {"primaryMuscle", "secondaryMuscles"} & fields:
+                    primary, secondary = self._exercise_muscles(connection, exercise_id)
                     self._replace_exercise_muscles(
                         connection,
                         exercise_id,
-                        payload.primaryMuscle,
-                        payload.secondaryMuscles,
+                        payload.primaryMuscle if "primaryMuscle" in fields else primary,
+                        payload.secondaryMuscles if "secondaryMuscles" in fields else secondary,
                     )
+                self._prune_exercise_images(connection)
                 connection.commit()
                 return self._serialize_exercise(
                     self._exercise_row(connection, exercise_id), connection
@@ -2268,6 +2449,7 @@ class RostamDatabase:
                     "DELETE FROM day_exercises WHERE exercise_id = ?", (exercise_id,)
                 )
                 connection.execute("DELETE FROM exercises WHERE id = ?", (exercise_id,))
+                self._prune_exercise_images(connection)
                 connection.commit()
 
     def _set_rows(
@@ -2315,7 +2497,42 @@ class RostamDatabase:
             "startDate": row["start_date"],
             "rating": row["rating"],
             "archived": row["archived_at"] is not None,
+            "photoRevision": row["photo_revision"],
         }
+
+    def save_supplement_photo(self, product_id: int, source: bytes) -> dict:
+        jpeg, thumbnail, _, _ = self._process_photo(source)
+        with self.connect() as connection, connection:
+            self._supplement_row(connection, product_id)
+            connection.execute(
+                """INSERT INTO supplement_photos(product_id, jpeg, thumbnail_jpeg) VALUES (?, ?, ?)
+                   ON CONFLICT(product_id) DO UPDATE SET
+                       jpeg=excluded.jpeg, thumbnail_jpeg=excluded.thumbnail_jpeg""",
+                (product_id, jpeg, thumbnail),
+            )
+            connection.execute(
+                "UPDATE supplement_products SET photo_revision=? WHERE id=?",
+                (uuid.uuid4().hex, product_id),
+            )
+            return self._supplement_product(self._supplement_row(connection, product_id))
+
+    def supplement_photo(self, product_id: int, *, thumbnail: bool) -> bytes:
+        column = "thumbnail_jpeg" if thumbnail else "jpeg"
+        with self.connect() as connection:
+            row = connection.execute(
+                f"SELECT {column} FROM supplement_photos WHERE product_id=?", (product_id,)
+            ).fetchone()
+            if row is None:
+                raise DomainError("Supplement photo not found.")
+            return row[0]
+
+    def delete_supplement_photo(self, product_id: int) -> None:
+        with self.connect() as connection, connection:
+            self._supplement_row(connection, product_id)
+            connection.execute("DELETE FROM supplement_photos WHERE product_id=?", (product_id,))
+            connection.execute(
+                "UPDATE supplement_products SET photo_revision=NULL WHERE id=?", (product_id,)
+            )
 
     @staticmethod
     def _supplement_row(connection: sqlite3.Connection, product_id: int) -> sqlite3.Row:
@@ -2335,6 +2552,50 @@ class RostamDatabase:
                     "ORDER BY archived_at IS NOT NULL, name COLLATE NOCASE, brand, id"
                 )
             ]
+
+    @staticmethod
+    def _insert_supplement_period(
+        connection: sqlite3.Connection,
+        product_id: int,
+        start: str,
+        end: str | None,
+        anchor: str,
+        interval: int,
+        target: str | None,
+    ) -> None:
+        if end is not None and end <= start:
+            raise DomainError("A schedule period must end after it starts.")
+        if connection.execute(
+            """SELECT 1 FROM supplement_schedule_periods WHERE product_id=?
+               AND (end_date IS NULL OR end_date > ?)
+               AND (? IS NULL OR start_date < ?)""",
+            (product_id, start, end, end),
+        ).fetchone():
+            raise DomainError("Supplement schedule periods cannot overlap.")
+        connection.execute(
+            """INSERT INTO supplement_schedule_periods
+               (product_id, start_date, end_date, anchor_date, interval_days, daily_target)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (product_id, start, end, anchor, interval, target),
+        )
+
+    @staticmethod
+    def _close_supplement_period(connection: sqlite3.Connection, period: sqlite3.Row, day: str):
+        if day <= period["start_date"]:
+            connection.execute(
+                "DELETE FROM supplement_schedule_periods WHERE id=?", (period["id"],)
+            )
+        else:
+            connection.execute(
+                "UPDATE supplement_schedule_periods SET end_date=? WHERE id=?", (day, period["id"])
+            )
+
+    @staticmethod
+    def _open_supplement_period(connection: sqlite3.Connection, product_id: int):
+        return connection.execute(
+            "SELECT * FROM supplement_schedule_periods WHERE product_id=? AND end_date IS NULL",
+            (product_id,),
+        ).fetchone()
 
     def save_supplement(self, payload, product_id: int | None = None) -> dict:
         name, unit, amount_unit = (
@@ -2357,6 +2618,7 @@ class RostamDatabase:
         form = payload.form.strip()
         now = self._utc_now()
         with self.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             if product_id is None:
                 product_id = connection.execute(
                     """INSERT INTO supplement_products(
@@ -2365,7 +2627,37 @@ class RostamDatabase:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (*values, form, payload.rating, now, now),
                 ).lastrowid
+                self._insert_supplement_period(
+                    connection, product_id, values[7], None, values[7], values[6], values[5]
+                )
             else:
+                previous = self._supplement_row(connection, product_id)
+                target, interval, start = values[5:8]
+                if previous["archived_at"] is None and (
+                    target != previous["daily_target"]
+                    or interval != previous["interval_days"]
+                    or start != previous["start_date"]
+                ):
+                    period = self._open_supplement_period(connection, product_id)
+                    if period is None:
+                        raise DomainError("Active supplement has no schedule period.")
+                    today = self.today().isoformat()
+                    start_changed = start != previous["start_date"]
+                    interval_changed = interval != previous["interval_days"]
+                    anchor = (
+                        start
+                        if start_changed
+                        else max(today, period["start_date"])
+                        if interval_changed
+                        else period["anchor_date"]
+                    )
+                    effective = (
+                        max(today, start) if start_changed else max(today, period["start_date"])
+                    )
+                    self._close_supplement_period(connection, period, today)
+                    self._insert_supplement_period(
+                        connection, product_id, effective, None, anchor, interval, target
+                    )
                 connection.execute(
                     """UPDATE supplement_products SET name=?, brand=?, unit=?,
                         amount_per_unit=?, amount_unit=?, daily_target=?, interval_days=?,
@@ -2390,10 +2682,42 @@ class RostamDatabase:
             ).rowcount:
                 raise DomainError("Supplement product not found.")
 
-    def archive_supplement(self, product_id: int, archived: bool) -> None:
-        now = self._utc_now()
+    def archive_supplement(
+        self, product_id: int, archived: bool, resume_date: date | None = None
+    ) -> None:
         with self.connect() as connection, connection:
-            self._supplement_row(connection, product_id)
+            connection.execute("BEGIN IMMEDIATE")
+            local_now = self.now_local()
+            today = local_now.date()
+            now = local_now.astimezone(UTC).isoformat(timespec="microseconds")
+            product = self._supplement_row(connection, product_id)
+            if archived == (product["archived_at"] is not None):
+                raise DomainError(
+                    "Supplement is already stopped."
+                    if archived
+                    else "Supplement is already active."
+                )
+            if archived:
+                period = self._open_supplement_period(connection, product_id)
+                if period is None:
+                    raise DomainError("Active supplement has no schedule period.")
+                self._close_supplement_period(connection, period, today.isoformat())
+            else:
+                start = (resume_date or today).isoformat()
+                if start < self._supplement_date(product["archived_at"]):
+                    raise DomainError("Resume date cannot be before the stop date.")
+                self._insert_supplement_period(
+                    connection,
+                    product_id,
+                    start,
+                    None,
+                    start,
+                    product["interval_days"],
+                    product["daily_target"],
+                )
+                connection.execute(
+                    "UPDATE supplement_products SET start_date=? WHERE id=?", (start, product_id)
+                )
             connection.execute(
                 "UPDATE supplement_products SET archived_at=?, updated_at=? WHERE id=?",
                 (now if archived else None, now, product_id),
@@ -2533,33 +2857,42 @@ class RostamDatabase:
             for row in self._supplement_intakes_between(connection, day, day + timedelta(days=1)):
                 totals[row["product_id"]] += Decimal(row["quantity"])
             cards = []
+            periods = {
+                period["product_id"]: period
+                for period in connection.execute(
+                    """SELECT * FROM supplement_schedule_periods
+                       WHERE start_date <= ? AND (end_date IS NULL OR end_date > ?)""",
+                    (day.isoformat(), day.isoformat()),
+                )
+            }
             for row in connection.execute(
                 "SELECT * FROM supplement_products ORDER BY name COLLATE NOCASE, brand, id"
             ):
                 product_id = row["id"]
-                elapsed = (day - date.fromisoformat(row["start_date"])).days
+                period = periods.get(product_id)
+                elapsed = (day - date.fromisoformat(period["anchor_date"])).days if period else -1
                 scheduled = (
-                    row["archived_at"] is None
-                    and elapsed >= 0
-                    and elapsed % row["interval_days"] == 0
+                    period is not None and elapsed >= 0 and elapsed % period["interval_days"] == 0
                 )
-                if today and row["archived_at"] is not None:
-                    continue
                 if not scheduled and product_id not in totals and product_id not in notes:
                     continue
                 quantity = totals[product_id]
+                target = period["daily_target"] if period else None
                 cards.append(
                     {
                         **self._supplement_product(row),
+                        "dailyTarget": target,
+                        "intervalDays": period["interval_days"] if period else row["interval_days"],
                         "quantity": format(quantity.normalize(), "f"),
                         "amount": format(
                             (quantity * Decimal(row["amount_per_unit"])).normalize(), "f"
                         ),
                         "note": notes.get(product_id),
+                        "scheduled": scheduled,
                         "due": today
                         and scheduled
-                        and row["daily_target"] is not None
-                        and quantity < Decimal(row["daily_target"]),
+                        and target is not None
+                        and quantity < Decimal(target),
                     }
                 )
         return cards
@@ -2835,13 +3168,8 @@ class RostamDatabase:
 
     def start_activity_entry(self, activity_id: int, started_at: str) -> dict:
         start = self._activity_time(started_at)
-        local_start = start.astimezone(self.settings.timezone)
-        if (
-            local_start.second
-            or local_start.microsecond
-            or (local_start.hour, local_start.minute) > (23, 58)
-        ):
-            raise DomainError("Start time must be a minute between 00:00 and 23:58.")
+        if start > self.now_local().astimezone(UTC):
+            raise DomainError("Activity cannot start in the future.")
         now = self._utc_now()
         with self.connect() as connection:
             activity = connection.execute(
@@ -2865,36 +3193,14 @@ class RostamDatabase:
             return self._serialize_activity_entry(row)
 
     def finish_activity_entry(
-        self, entry_id: int, started_at: str, ended_at: str, note: str
+        self,
+        entry_id: int,
+        started_at: str,
+        ended_at: str | None,
+        note: str,
+        duration_seconds: int | None = None,
     ) -> dict:
-        start, end = self._activity_time(started_at), self._activity_time(ended_at)
-        self._validate_activity_range(start, end)
-        with self.connect() as connection:
-            row = connection.execute(
-                "SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id WHERE x.id=?",
-                (entry_id,),
-            ).fetchone()
-            if row is None:
-                raise DomainError("Activity entry not found.")
-            self._ensure_activity_interval_available(
-                connection, row["activity_id"], start, end, row["name"], entry_id
-            )
-            connection.execute(
-                "UPDATE activity_entries SET started_at=?, ended_at=?, note=?, updated_at=? WHERE id=?",
-                (
-                    start.isoformat(timespec="microseconds"),
-                    end.isoformat(timespec="microseconds"),
-                    note.strip(),
-                    self._utc_now(),
-                    entry_id,
-                ),
-            )
-            updated = connection.execute(
-                "SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id WHERE x.id=?",
-                (entry_id,),
-            ).fetchone()
-            connection.commit()
-            return self._serialize_activity_entry(updated)
+        return self.update_activity_entry(entry_id, started_at, ended_at, note, duration_seconds)
 
     def delete_activity_entry(self, entry_id: int) -> None:
         with self.connect() as connection:
@@ -2906,17 +3212,36 @@ class RostamDatabase:
             connection.commit()
 
     def update_activity_entry(
-        self, entry_id: int, started_at: str, ended_at: str, note: str
+        self,
+        entry_id: int,
+        started_at: str,
+        ended_at: str | None,
+        note: str,
+        duration_seconds: int | None = None,
     ) -> dict:
-        start, end = self._activity_time(started_at), self._activity_time(ended_at)
+        start = self._activity_time(started_at)
+        end = (
+            self._activity_time(ended_at)
+            if ended_at is not None
+            else start + timedelta(seconds=duration_seconds or 0)
+        )
         self._validate_activity_range(start, end)
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id WHERE x.id=?",
                 (entry_id,),
             ).fetchone()
             if row is None:
                 raise DomainError("Activity entry not found.")
+            zone = self.settings.timezone
+            original = datetime.fromisoformat(row["started_at"]).astimezone(zone).date()
+            target = start.astimezone(zone).date()
+            if target != original:
+                if row["ended_at"] is None:
+                    raise DomainError("Finish the session before moving it.")
+                if target > self.today():
+                    raise DomainError("Cannot move a session to a future day.")
             self._ensure_activity_interval_available(
                 connection, row["activity_id"], start, end, row["name"], entry_id
             )
@@ -2938,21 +3263,34 @@ class RostamDatabase:
             return self._serialize_activity_entry(row)
 
     def _validate_activity_range(self, start: datetime, end: datetime) -> None:
+        if end - start < timedelta(seconds=1):
+            raise DomainError("End time must be at least one second after start time.")
         local_start = start.astimezone(self.settings.timezone)
         local_end = end.astimezone(self.settings.timezone)
-        if (
-            local_start.second
-            or local_start.microsecond
-            or local_end.second
-            or local_end.microsecond
-        ):
-            raise DomainError("Activity times must be set to the minute.")
-        if (local_start.hour, local_start.minute) > (23, 58):
-            raise DomainError("Start time must be no later than 23:58.")
         if local_start.date() != local_end.date():
-            raise DomainError("Activity start and end must be on the same day.")
-        if end - start < timedelta(minutes=1):
-            raise DomainError("End time must be at least one minute after start time.")
+            raise DomainError("Activity must finish on the selected day.")
+
+    def activity_reminder(self) -> dict:
+        now = self.now_local()
+        at_cutoff = (now.hour, now.minute) >= (23, 59)
+        cutoff_date = now.date() if at_cutoff else now.date() - timedelta(days=1)
+        cutoff = (
+            now.astimezone(UTC)
+            if at_cutoff
+            else datetime.combine(
+                cutoff_date, time(23, 59, 59, 999999), self.settings.timezone
+            ).astimezone(UTC)
+        )
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT x.*, a.name FROM activity_entries x JOIN activities a ON a.id=x.activity_id
+                WHERE x.ended_at IS NULL AND x.started_at <= ? ORDER BY x.started_at, x.id""",
+                (cutoff.isoformat(timespec="microseconds"),),
+            ).fetchall()
+        return {
+            "cutoffDate": cutoff_date.isoformat(),
+            "entries": [self._serialize_activity_entry(row) for row in rows],
+        }
 
     def _ensure_activity_interval_available(
         self,
@@ -2980,7 +3318,7 @@ class RostamDatabase:
                     raise DomainError(
                         f"A {activity_name} session is already running. Stop it before starting another."
                     )
-                candidate_end = max(now, start + timedelta(minutes=1))
+                candidate_end = max(now, start + timedelta(seconds=1))
                 if start < other_end and other_start < candidate_end:
                     raise DomainError(
                         f"That start time overlaps another {activity_name} session. Choose a different time."
@@ -3332,11 +3670,14 @@ class RostamDatabase:
                 receipt[0] if receipt else None,
             ),
         )
-        if active and day_value == self.today().isoformat():
-            self._roll_rotation(connection, active["id"])
-            if first_today and not member and getattr(payload, "enrollInRotation", None):
-                self._enroll_today(connection, active["id"], exercise_id, day_value)
-            self._resolve_due_if_logged(connection, active["id"], day_value)
+        if (
+            active
+            and day_value == self.today().isoformat()
+            and first_today
+            and not member
+            and getattr(payload, "enrollInRotation", None)
+        ):
+            self._enroll_today(connection, active["id"], exercise_id, day_value)
         row = connection.execute(
             "SELECT * FROM exercise_sets WHERE id = ?", (cursor.lastrowid,)
         ).fetchone()
@@ -3404,13 +3745,6 @@ class RostamDatabase:
                     set_id,
                 ),
             )
-            if (
-                current["workout_exercise_id"] is None
-                and current["entry_date"] == self.today().isoformat()
-            ):
-                active = connection.execute("SELECT id FROM rotations WHERE active = 1").fetchone()
-                if active:
-                    self._reorder_enrolled_today(connection, active["id"], current["entry_date"])
             connection.commit()
             return self._serialize_set(
                 connection.execute("SELECT * FROM exercise_sets WHERE id = ?", (set_id,)).fetchone()
@@ -3436,20 +3770,6 @@ class RostamDatabase:
                     "DELETE FROM day_exercises WHERE entry_date = ? AND exercise_id = ?",
                     (row["entry_date"], row["exercise_id"]),
                 )
-            if row["workout_exercise_id"] is None and row["entry_date"] == self.today().isoformat():
-                active = connection.execute("SELECT * FROM rotations WHERE active = 1").fetchone()
-                if active:
-                    self._reorder_enrolled_today(connection, active["id"], row["entry_date"])
-                if active and active["due_exercise_id"] == row["exercise_id"]:
-                    remaining = connection.execute(
-                        "SELECT 1 FROM exercise_sets WHERE workout_exercise_id IS NULL AND entry_date = ? AND exercise_id = ?",
-                        (row["entry_date"], row["exercise_id"]),
-                    ).fetchone()
-                    if not remaining and active["resolved_kind"] == "completed":
-                        connection.execute(
-                            "UPDATE rotations SET resolved_date = NULL, resolved_kind = NULL WHERE id = ?",
-                            (active["id"],),
-                        )
             connection.commit()
 
     def _rotation_ids(self, connection: sqlite3.Connection, rotation_id: int) -> list[int]:
@@ -3487,165 +3807,23 @@ class RostamDatabase:
             raise DomainError("Rotation not found.")
         return row
 
-    def _next_rotation_position(
-        self, connection: sqlite3.Connection, rotation_id: int
-    ) -> tuple[int | None, int | None] | None:
-        row = self._rotation_row(connection, rotation_id)
-        today = self.today().isoformat()
-        ids = self._rotation_ids(connection, rotation_id)
-        due_position = row["due_position"]
-        if due_position is None or not 0 <= due_position < len(ids):
-            due_position = 0 if ids else None
-            due = ids[due_position] if due_position is not None else None
-            return due, due_position
-        elif row["resolved_date"] and row["resolved_date"] < today:
-            start = due_position
-            due = ids[start]
-            for step in range(1, len(ids) + 1):
-                candidate_position = (start + step) % len(ids)
-                candidate = ids[candidate_position]
-                newly_completed = connection.execute(
-                    "SELECT 1 FROM rotation_members m WHERE m.rotation_id = ? "
-                    "AND m.position = ? AND m.enrolled_date = ? AND EXISTS ("
-                    "SELECT 1 FROM exercise_sets s WHERE s.exercise_id = m.exercise_id "
-                    "AND s.workout_exercise_id IS NULL AND s.entry_date = m.enrolled_date)",
-                    (rotation_id, candidate_position, row["resolved_date"]),
-                ).fetchone()
-                if not newly_completed:
-                    due = candidate
-                    due_position = candidate_position
-                    break
-            return due, due_position
-        return None
-
-    def _roll_rotation(self, connection: sqlite3.Connection, rotation_id: int) -> None:
-        position = self._next_rotation_position(connection, rotation_id)
-        if position is not None:
-            connection.execute(
-                "UPDATE rotations SET due_exercise_id = ?, due_position = ?, resolved_date = NULL, "
-                "resolved_kind = NULL WHERE id = ?",
-                (*position, rotation_id),
-            )
-
-    def _resolve_due_if_logged(
-        self, connection: sqlite3.Connection, rotation_id: int, day: str
-    ) -> None:
-        row = self._rotation_row(connection, rotation_id)
-        if row["due_exercise_id"] is None:
-            return
-        logged = connection.execute(
-            "SELECT 1 FROM exercise_sets WHERE workout_exercise_id IS NULL AND entry_date = ? AND exercise_id = ? LIMIT 1",
-            (day, row["due_exercise_id"]),
-        ).fetchone()
-        if logged:
-            connection.execute(
-                "UPDATE rotations SET resolved_date = ?, resolved_kind = 'completed' WHERE id = ?",
-                (day, rotation_id),
-            )
-
     def _remove_from_rotations(self, connection: sqlite3.Connection, exercise_id: int) -> None:
         rotations = connection.execute(
-            "SELECT DISTINCT rotation_id FROM rotation_members WHERE exercise_id = ?",
-            (exercise_id,),
+            "SELECT rotation_id FROM rotation_members WHERE exercise_id = ?", (exercise_id,)
         ).fetchall()
         for row in rotations:
             rotation_id = row["rotation_id"]
-            rotation = self._rotation_row(connection, rotation_id)
-            due_member = (
-                connection.execute(
-                    "SELECT member_id FROM rotation_members WHERE rotation_id = ? AND position = ?",
-                    (rotation_id, rotation["due_position"]),
-                ).fetchone()
-                if rotation["due_position"] is not None
-                else None
-            )
             connection.execute(
                 "DELETE FROM rotation_members WHERE rotation_id = ? AND exercise_id = ?",
                 (rotation_id, exercise_id),
             )
             remaining = connection.execute(
-                "SELECT member_id, exercise_id FROM rotation_members WHERE rotation_id = ? ORDER BY position",
+                "SELECT member_id FROM rotation_members WHERE rotation_id = ? ORDER BY position",
                 (rotation_id,),
             ).fetchall()
             self._set_rotation_order(
                 connection, rotation_id, [item["member_id"] for item in remaining]
             )
-            next_position = next(
-                (
-                    i
-                    for i, item in enumerate(remaining)
-                    if due_member and item["member_id"] == due_member["member_id"]
-                ),
-                0 if remaining else None,
-            )
-            due_id = remaining[next_position]["exercise_id"] if next_position is not None else None
-            connection.execute(
-                "UPDATE rotations SET due_exercise_id = ?, due_position = ? WHERE id = ?",
-                (due_id, next_position, rotation_id),
-            )
-            self._roll_rotation(connection, rotation_id)
-
-    def _reorder_enrolled_today(
-        self, connection: sqlite3.Connection, rotation_id: int, day: str
-    ) -> None:
-        row = self._rotation_row(connection, rotation_id)
-        ids = self._rotation_ids(connection, rotation_id)
-        due = row["due_exercise_id"]
-        due_position = row["due_position"]
-        newcomers = connection.execute(
-            "SELECT member_id, exercise_id FROM rotation_members WHERE rotation_id = ? AND enrolled_date = ? "
-            "AND auto_order = 1",
-            (rotation_id, day),
-        ).fetchall()
-        newcomer_ids = {item["member_id"] for item in newcomers if item["exercise_id"] != due}
-        if not newcomer_ids or due not in ids or due_position is None:
-            return
-        ordered_new = sorted(
-            newcomer_ids,
-            key=lambda member_id: (
-                connection.execute(
-                    "SELECT MIN(s.occurred_at) FROM exercise_sets s JOIN rotation_members m "
-                    "ON s.exercise_id = m.exercise_id WHERE s.workout_exercise_id IS NULL AND m.member_id = ? AND entry_date = ?",
-                    (member_id, day),
-                ).fetchone()[0]
-                or "9999",
-                connection.execute(
-                    "SELECT enroll_sequence FROM rotation_members WHERE member_id = ?",
-                    (member_id,),
-                ).fetchone()[0],
-            ),
-        )
-        member_rows = connection.execute(
-            "SELECT member_id, exercise_id FROM rotation_members WHERE rotation_id = ? ORDER BY position",
-            (rotation_id,),
-        ).fetchall()
-        remaining = [item for item in member_rows if item["member_id"] not in newcomer_ids]
-        due_member = next(
-            (
-                item
-                for item in remaining
-                if item["member_id"]
-                == connection.execute(
-                    "SELECT member_id FROM rotation_members WHERE rotation_id = ? AND position = ?",
-                    (rotation_id, due_position),
-                ).fetchone()["member_id"]
-            ),
-            None,
-        )
-        if due_member is None:
-            return
-        at = remaining.index(due_member) + 1
-        new_rows = [
-            connection.execute(
-                "SELECT member_id, exercise_id FROM rotation_members WHERE member_id = ?",
-                (member_id,),
-            ).fetchone()
-            for member_id in ordered_new
-        ]
-        ordered_members = remaining[:at] + new_rows + remaining[at:]
-        self._set_rotation_order(
-            connection, rotation_id, [item["member_id"] for item in ordered_members]
-        )
 
     def _enroll_today(
         self, connection: sqlite3.Connection, rotation_id: int, exercise_id: int, day: str
@@ -3666,11 +3844,14 @@ class RostamDatabase:
                 sequence,
             ),
         )
-        self._reorder_enrolled_today(connection, rotation_id, day)
 
-    def _serialize_rotation(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict:
-        ids = self._rotation_ids(connection, row["id"])
-        today = self.today().isoformat()
+    def _serialize_rotation(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, day_value: str | None = None
+    ) -> dict:
+        ids = list(dict.fromkeys(self._rotation_ids(connection, row["id"])))
+        day = self._parse_day(day_value or self.today().isoformat())
+        day_text = day.isoformat()
+        last_done_dates = self._last_done_dates(connection, ids, day_text)
         members = []
         for position, exercise_id in enumerate(ids):
             exercise = connection.execute(
@@ -3678,39 +3859,58 @@ class RostamDatabase:
                 "AS has_history FROM exercises e WHERE e.id = ?",
                 (exercise_id,),
             ).fetchone()
-            last = connection.execute(
-                "SELECT MAX(entry_date) FROM exercise_sets WHERE workout_exercise_id IS NULL AND exercise_id = ? "
-                "AND entry_date <= ?",
-                (exercise_id, today),
-            ).fetchone()[0]
+            last = last_done_dates.get(exercise_id)
             members.append(
                 {
                     "exercise": self._serialize_exercise(exercise, connection),
                     "position": position,
                     "lastDoneDate": last,
-                    "daysSinceLastDone": (self.today() - date.fromisoformat(last)).days
-                    if last
-                    else None,
+                    "daysSinceLastDone": (day - date.fromisoformat(last)).days if last else None,
+                    **(
+                        {
+                            "skippedUntil": connection.execute(
+                                "SELECT CASE WHEN skipped_until > ? THEN skipped_until END FROM rotation_members "
+                                "WHERE rotation_id = ? AND exercise_id = ?",
+                                (day_text, row["id"], exercise_id),
+                            ).fetchone()[0]
+                        }
+                        if day == self.today()
+                        else {}
+                    ),
+                    "paused": bool(exercise["recommendation_paused_forever"])
+                    or bool(
+                        exercise["recommendation_paused_until"]
+                        and date.fromisoformat(exercise["recommendation_paused_until"])
+                        > self.today()
+                    ),
                 }
             )
         return {
             "id": row["id"],
             "name": row["name"],
             "active": bool(row["active"]),
-            "dueExerciseId": row["due_exercise_id"],
-            "duePosition": row["due_position"],
-            "resolvedToday": row["resolved_kind"] if row["resolved_date"] == today else None,
             "archivedAt": row["archived_at"],
             "members": members,
         }
 
-    def rotations(self, status: str = "active") -> list[dict]:
+    @staticmethod
+    def _rank_rotation_members(members: list[dict]) -> list[dict]:
+        members.sort(
+            key=lambda member: (
+                member["lastDoneDate"] is not None,
+                member["lastDoneDate"] or "",
+                member["exercise"]["name"].casefold(),
+            )
+        )
+        for position, member in enumerate(members):
+            member["position"] = position
+        return members
+
+    def rotations(self, status: str = "active", day_value: str | None = None) -> list[dict]:
         if status not in {"active", "archived", "all"}:
             raise DomainError("Rotation status must be active, archived, or all.")
         with self.connect() as connection:
-            snapshot = self._snapshot_connection.get() is not None
-            if not snapshot:
-                connection.execute("BEGIN IMMEDIATE")
+            day = self._parse_day(day_value or self.today().isoformat())
             archived_filter = (
                 " WHERE archived_at IS NULL"
                 if status == "active"
@@ -3723,21 +3923,9 @@ class RostamDatabase:
             for row in rows:
                 rotation_id = row["id"]
                 rotation = self._rotation_row(connection, rotation_id)
-                if snapshot:
-                    item = self._serialize_rotation(connection, rotation)
-                    if rotation["active"]:
-                        position = self._next_rotation_position(connection, rotation_id)
-                        if position is not None:
-                            item["dueExerciseId"], item["duePosition"] = position
-                            item["resolvedToday"] = None
-                else:
-                    if rotation["active"]:
-                        self._roll_rotation(connection, rotation_id)
-                        rotation = self._rotation_row(connection, rotation_id)
-                    item = self._serialize_rotation(connection, rotation)
+                item = self._serialize_rotation(connection, rotation, day.isoformat())
+                item["members"] = self._rank_rotation_members(item["members"])
                 result.append(item)
-            if not snapshot:
-                connection.commit()
             return result
 
     def rotation_recommendations(self, days: int) -> list[dict]:
@@ -3816,6 +4004,7 @@ class RostamDatabase:
             return self._serialize_rotation(connection, self._rotation_row(connection, row["id"]))
 
     def set_rotation_members(self, rotation_id: int, exercise_ids: list[int]) -> dict:
+        exercise_ids = list(dict.fromkeys(exercise_ids))
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._rotation_row(connection, rotation_id)
@@ -3828,12 +4017,6 @@ class RostamDatabase:
                 "WHERE rotation_id = ? ORDER BY position",
                 (rotation_id,),
             ).fetchall()
-            old_due_position = self._rotation_row(connection, rotation_id)["due_position"]
-            old_due_member = (
-                old[old_due_position]["member_id"]
-                if old_due_position is not None and old_due_position < len(old)
-                else None
-            )
             unused = list(old)
             ordered_member_ids = []
             for position, exercise_id in enumerate(exercise_ids):
@@ -3865,46 +4048,20 @@ class RostamDatabase:
                     "UPDATE rotation_members SET position = ? WHERE member_id = ?",
                     (position, member_id),
                 )
-            next_due_position = (
-                ordered_member_ids.index(old_due_member)
-                if old_due_member in ordered_member_ids
-                else (0 if exercise_ids else None)
-            )
-            next_due = exercise_ids[next_due_position] if next_due_position is not None else None
-            connection.execute(
-                "UPDATE rotations SET due_exercise_id = ?, due_position = ? WHERE id = ?",
-                (next_due, next_due_position, rotation_id),
-            )
             connection.execute(
                 "UPDATE rotation_members SET auto_order = 0 WHERE rotation_id = ?", (rotation_id,)
             )
-            self._roll_rotation(connection, rotation_id)
             connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
 
-    def activate_rotation(
-        self,
-        rotation_id: int,
-        first_exercise_id: int | None = None,
-        *,
-        first_position: int | None = None,
-    ) -> dict:
+    def activate_rotation(self, rotation_id: int) -> dict:
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._rotation_row(connection, rotation_id)
-            ids = self._rotation_ids(connection, rotation_id)
-            if first_position is None:
-                first_position = ids.index(first_exercise_id) if first_exercise_id in ids else -1
-            if first_position < 0 or first_position >= len(ids):
-                raise DomainError("Choose an exercise in this rotation to start with.")
-            first_exercise_id = ids[first_position]
+            if not self._rotation_ids(connection, rotation_id):
+                raise DomainError("Add exercises to this rotation first.")
             connection.execute("UPDATE rotations SET active = 0 WHERE active = 1")
-            connection.execute(
-                "UPDATE rotations SET active = 1, due_exercise_id = ?, due_position = ?, "
-                "resolved_date = NULL, resolved_kind = NULL WHERE id = ?",
-                (first_exercise_id, first_position, rotation_id),
-            )
-            self._resolve_due_if_logged(connection, rotation_id, self.today().isoformat())
+            connection.execute("UPDATE rotations SET active = 1 WHERE id = ?", (rotation_id,))
             connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
 
@@ -3916,31 +4073,82 @@ class RostamDatabase:
                 connection.commit()
             return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
 
-    def skip_rotation_today(self, rotation_id: int, undo: bool = False) -> dict:
+    def skip_rotation_member(
+        self,
+        rotation_id: int,
+        exercise_id: int,
+        day_value: str,
+        days: int,
+        workout_id: int | None = None,
+    ) -> dict:
+        day = self._parse_day(day_value)
+        if day != self.today():
+            raise DomainError("Exercises can only be skipped from today.")
+        if days < 1:
+            raise DomainError("Skip days must be a positive whole number.")
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._roll_rotation(connection, rotation_id)
-            row = self._rotation_row(connection, rotation_id)
-            if not row["active"] or row["due_exercise_id"] is None:
-                raise DomainError("Activate a rotation with members first.")
-            today = self.today().isoformat()
-            if undo:
-                if row["resolved_date"] != today or row["resolved_kind"] != "skipped":
-                    raise DomainError("There is no skip to undo today.")
-                connection.execute(
-                    "UPDATE rotations SET resolved_date = NULL, resolved_kind = NULL WHERE id = ?",
-                    (rotation_id,),
-                )
-                self._resolve_due_if_logged(connection, rotation_id, today)
+            if day != self.today():
+                raise DomainError("Exercises can only be skipped from today.")
+            try:
+                skipped_until = (day + timedelta(days=days)).isoformat()
+            except OverflowError as exc:
+                raise DomainError("Skip duration is too large.") from exc
+            rotation = self._rotation_row(connection, rotation_id)
+            if not rotation["active"]:
+                raise DomainError("This rotation is no longer active.")
+            if workout_id is not None:
+                workout = connection.execute(
+                    "SELECT started_at, ended_at FROM workouts WHERE id = ?", (workout_id,)
+                ).fetchone()
+                if (
+                    workout is None
+                    or workout["ended_at"] is not None
+                    or datetime.fromisoformat(workout["started_at"])
+                    .astimezone(self.settings.timezone)
+                    .date()
+                    != day
+                ):
+                    raise DomainError("The selected workout is no longer active today.")
+                present = {
+                    row["exercise_id"]
+                    for row in connection.execute(
+                        "SELECT exercise_id FROM workout_exercises WHERE workout_id = ?",
+                        (workout_id,),
+                    )
+                }
             else:
-                if row["resolved_date"] == today:
-                    raise DomainError("Today's due exercise is already resolved.")
-                connection.execute(
-                    "UPDATE rotations SET resolved_date = ?, resolved_kind = 'skipped' WHERE id = ?",
-                    (today, rotation_id),
+                present = set()
+            present.update(
+                row["exercise_id"]
+                for row in connection.execute(
+                    "SELECT exercise_id FROM day_exercises WHERE entry_date = ?", (day_value,)
                 )
+            )
+            members = self._serialize_rotation(connection, rotation, day_value)["members"]
+            members = self._rank_rotation_members(members)
+            current_next = next(
+                (
+                    member
+                    for member in members
+                    if not member["paused"]
+                    and member["exercise"]["id"] not in present
+                    and not (member["skippedUntil"] and member["skippedUntil"] > day_value)
+                ),
+                None,
+            )
+            if current_next is None or current_next["exercise"]["id"] != exercise_id:
+                raise WorkoutSetConflict("Up next changed. Refresh and confirm the new choice.")
+            connection.execute(
+                "UPDATE rotation_members SET skipped_until = ? WHERE rotation_id = ? AND exercise_id = ?",
+                (skipped_until, rotation_id, exercise_id),
+            )
             connection.commit()
-            return self._serialize_rotation(connection, self._rotation_row(connection, rotation_id))
+            result = self._serialize_rotation(
+                connection, self._rotation_row(connection, rotation_id), day_value
+            )
+            result["members"] = self._rank_rotation_members(result["members"])
+            return result
 
     def create_backup(self, category: str) -> dict:
         """Take a consistent online snapshot; never copy a WAL database on disk."""
@@ -4059,6 +4267,12 @@ class RostamDatabase:
         directory = self.settings.backup_directory.resolve()
         if path.parent != directory or not path.is_file():
             raise DomainError("Backup not found.")
+        if not re.fullmatch(
+            r"(?:daily|weekly|on-demand|pre-restore|pre-import|pre-delete)-\d{8}T\d{6}[+-]\d{4}(?:-\d+)?\.sqlite3",
+            backup_id,
+        ):
+            raise DomainError("Invalid backup identifier.")
+        self._validate_restore_source(path)
         return path
 
     def delete_backup(self, backup_id: str) -> None:
@@ -4107,6 +4321,50 @@ class RostamDatabase:
             source.close()
 
     def _verify_live_database(self) -> None:
+        def constraints(db: sqlite3.Connection, name: str) -> tuple[set, set, set]:
+            unique = set()
+            for index in db.execute("SELECT * FROM pragma_index_list(?)", (name,)):
+                if index["unique"]:
+                    columns = tuple(
+                        row["name"]
+                        for row in db.execute(
+                            "SELECT * FROM pragma_index_info(?) ORDER BY seqno",
+                            (index["name"],),
+                        )
+                    )
+                    sql = (
+                        db.execute(
+                            "SELECT sql FROM sqlite_master WHERE name = ?",
+                            (index["name"],),
+                        ).fetchone()[0]
+                        or ""
+                    )
+                    predicate = re.split(r"\bWHERE\b", sql, flags=re.IGNORECASE)
+                    unique.add(
+                        (
+                            columns,
+                            predicate[-1].strip().casefold() if len(predicate) > 1 else "",
+                        )
+                    )
+            foreign = {
+                tuple(row[key] for key in ("table", "from", "to", "on_update", "on_delete"))
+                for row in db.execute("SELECT * FROM pragma_foreign_key_list(?)", (name,))
+            }
+            sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            checks = set()
+            definition = sql[0] or "" if sql else ""
+            for match in re.finditer(r"\bCHECK\s*\(", definition, re.IGNORECASE):
+                depth = 1
+                for pos in range(match.end(), len(definition)):
+                    depth += (definition[pos] == "(") - (definition[pos] == ")")
+                    if depth == 0:
+                        checks.add(re.sub(r"\s+", "", definition[match.end() : pos]).casefold())
+                        break
+            return unique, foreign, checks
+
         with self.connect() as connection:
             # Derive required columns from current migrations rather than a second schema list.
             with tempfile.TemporaryDirectory(prefix="rostam-schema-") as directory:
@@ -4133,6 +4391,19 @@ class RostamDatabase:
                         if not required <= actual:
                             raise DomainError(
                                 f"Backup schema is missing required columns in {name}."
+                            )
+
+                        expected_unique, expected_foreign, expected_checks = constraints(
+                            expected, name
+                        )
+                        actual_unique, actual_foreign, actual_checks = constraints(connection, name)
+                        if (
+                            not expected_unique <= actual_unique
+                            or not expected_foreign <= actual_foreign
+                            or not expected_checks <= actual_checks
+                        ):
+                            raise DomainError(
+                                f"Backup schema is missing required constraints in {name}."
                             )
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise DomainError("Restored database integrity check failed.")
@@ -4226,13 +4497,26 @@ class RostamDatabase:
         notification = {"message": message, "createdAt": self.now_local().isoformat()}
         try:
             with self.connect() as connection:
-                connection.execute(
-                    "INSERT INTO system_notifications(message, created_at) VALUES (?, ?)",
-                    (notification["message"], notification["createdAt"]),
-                )
-                connection.commit()
+                last = connection.execute(
+                    "SELECT message FROM system_notifications ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if not last or last["message"] != message:
+                    connection.execute(
+                        "INSERT INTO system_notifications(message, created_at) VALUES (?, ?)",
+                        (notification["message"], notification["createdAt"]),
+                    )
+                    connection.execute(
+                        "DELETE FROM system_notifications WHERE id NOT IN "
+                        "(SELECT id FROM system_notifications ORDER BY id DESC LIMIT 20)"
+                    )
+                    connection.commit()
         except (sqlite3.Error, OSError):
-            self._backup_notifications.append(notification)
+            if (
+                not self._backup_notifications
+                or self._backup_notifications[-1]["message"] != message
+            ):
+                self._backup_notifications.append(notification)
+                self._backup_notifications = self._backup_notifications[-20:]
 
     def backup_notifications(self) -> list[dict[str, str]]:
         try:
@@ -4243,9 +4527,9 @@ class RostamDatabase:
                         "SELECT message, created_at FROM system_notifications ORDER BY id DESC LIMIT 20"
                     )
                 ]
-            return self._backup_notifications + saved
+            return (self._backup_notifications[::-1] + saved)[:20]
         except (sqlite3.Error, OSError):
-            return self._backup_notifications.copy()
+            return self._backup_notifications[::-1]
 
     def update_backup_settings(self, payload: dict) -> dict:
         required = set(self.backup_settings())

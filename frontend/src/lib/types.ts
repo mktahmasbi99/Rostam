@@ -73,15 +73,14 @@ export interface RotationMember {
   position?: number;
   lastDoneDate: string | null;
   daysSinceLastDone: number | null;
+  paused?: boolean;
+  skippedUntil?: string | null;
 }
 export interface RotationRecommendation { exercise: Exercise; date: string; }
 export interface Rotation {
   id: number;
   name: string;
   active: boolean;
-  dueExerciseId: number | null;
-  duePosition?: number | null;
-  resolvedToday: "completed" | "skipped" | null;
   archivedAt?: string | null;
   members: RotationMember[];
 }
@@ -139,7 +138,7 @@ export interface WorkoutExercise {
   sets: ExerciseSet[];
 }
 export interface Workout extends WorkoutSummary { exercises: WorkoutExercise[]; ledgerGeneration?: string; }
-export interface WorkoutPayload { name?: string; startedAt?: string; endedAt?: string; }
+export interface WorkoutPayload { moveToDate?: string; name?: string; startedAt?: string; endedAt?: string; }
 
 export interface DayData {
   date: string;
@@ -167,12 +166,14 @@ export interface SupplementProduct extends SupplementPayload {
   id: number;
   rating: number | null;
   archived: boolean;
+  photoRevision?: string | null;
 }
 
 export interface SupplementCard extends SupplementProduct {
   quantity: string;
   amount: string;
   note: string | null;
+  scheduled: boolean;
   due: boolean;
 }
 
@@ -213,6 +214,7 @@ export interface ActivityEntry {
   startedAt: string; endedAt: string | null; durationSeconds: number | null;
   note: string; createdAt: string;
 }
+export interface ActivityReminder { cutoffDate: string; entries: ActivityEntry[]; }
 
 export interface DailyNote { date: string; body: string; createdAt: string; updatedAt: string; }
 export interface DailyNotePage { items: DailyNote[]; nextBeforeDate: string | null; }

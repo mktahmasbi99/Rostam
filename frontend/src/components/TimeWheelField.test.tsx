@@ -34,11 +34,11 @@ describe("TimeWheelField", () => {
     await user.click(screen.getByRole("button", { name: "Start time" }));
     const wheel = screen.getByRole("spinbutton", { name: "Minute" });
     const scroller = wheel.querySelector(".time-wheel-scroll")!;
-    expect(scroller.scrollTop).toBe(20 * 36);
-    fireEvent.scroll(scroller, { target: { scrollTop: 23 * 36 + 8 } });
+    expect(scroller.scrollTop).toBe((4 * 60 + 20) * 36);
+    fireEvent.scroll(scroller, { target: { scrollTop: (4 * 60 + 23) * 36 + 8 } });
     expect(wheel).toHaveAttribute("aria-valuenow", "23");
-    expect(scroller.scrollTop).toBe(23 * 36 + 8);
-    fireEvent.scroll(scroller, { target: { scrollTop: 30 * 36 } });
+    expect(scroller.scrollTop).toBe((4 * 60 + 23) * 36 + 8);
+    fireEvent.scroll(scroller, { target: { scrollTop: (4 * 60 + 30) * 36 } });
     expect(wheel).toHaveAttribute("aria-valuenow", "30");
     await user.click(screen.getByRole("button", { name: "Set time" }));
     expect(onChange).toHaveBeenCalledWith("12:30");
@@ -50,11 +50,65 @@ describe("TimeWheelField", () => {
     await user.click(screen.getByRole("button", { name: "Start time" }));
     const wheel = screen.getByRole("spinbutton", { name: "Minute" });
     const scroller = wheel.querySelector(".time-wheel-scroll")!;
-    fireEvent.scroll(scroller, { target: { scrollTop: 22 * 36 } });
+    fireEvent.scroll(scroller, { target: { scrollTop: (4 * 60 + 22) * 36 } });
     expect(wheel).toHaveAttribute("aria-valuenow", "25");
     fireEvent.keyDown(wheel, { key: "ArrowDown" });
     expect(wheel).toHaveAttribute("aria-valuenow", "20");
-    expect(scroller.scrollTop).toBe(20 * 36);
+    expect(scroller.scrollTop).toBe((4 * 60 + 20) * 36);
+  });
+
+  it("wraps all wheels independently in both directions across repeated rotations", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<TimeWheelField label="Time" value="23:59:59" seconds onChange={onChange} />);
+    await user.click(screen.getByRole("button", { name: "Time" }));
+    for (const [label, zero] of [["Hour", 0], ["Minute", 0], ["Second", 0]] as const) {
+      const wheel = screen.getByRole("spinbutton", { name: label });
+      fireEvent.keyDown(wheel, { key: "ArrowUp" });
+      expect(wheel).toHaveAttribute("aria-valuenow", String(zero));
+      fireEvent.keyDown(wheel, { key: "ArrowDown" });
+      expect(wheel).toHaveAttribute("aria-valuenow", label === "Hour" ? "23" : "59");
+      const scroller = wheel.querySelector(".time-wheel-scroll")!;
+      const count = label === "Hour" ? 24 : 60;
+      // Simulate native scrolling through several copies and the rebase.
+      for (let i = 0; i < 3; i++) {
+        const top = scroller.scrollTop;
+        fireEvent.scroll(scroller, { target: { scrollTop: top + count * 36 } });
+        expect(wheel).toHaveAttribute("aria-valuenow", String(count - 1));
+      }
+      fireEvent.keyDown(wheel, { key: "ArrowUp" });
+      fireEvent.keyDown(wheel, { key: "ArrowUp" });
+      expect(wheel).toHaveAttribute("aria-valuenow", "1");
+    }
+    await user.click(screen.getByRole("button", { name: "Set time" }));
+    expect(onChange).toHaveBeenCalledWith("01:01:01");
+  });
+
+  it("rebases scrolling by whole rotations and skips blocked rows at the seam", async () => {
+    const user = userEvent.setup();
+    render(<TimeWheelField label="Time" value="14:59" onChange={vi.fn()}
+      blockedIntervals={[{ startMinute: 14 * 60, endMinute: 14 * 60 + 2 }]} />);
+    await user.click(screen.getByRole("button", { name: "Time" }));
+    const wheel = screen.getByRole("spinbutton", { name: "Minute" });
+    const scroller = wheel.querySelector(".time-wheel-scroll")!;
+    fireEvent.scroll(scroller, { target: { scrollTop: (7 * 60 + 59) * 36 + 20 } });
+    expect(scroller.scrollTop).toBe(4 * 60 * 36 - 16);
+    expect(wheel).toHaveAttribute("aria-valuenow", "2");
+    expect(screen.getByRole("spinbutton", { name: "Hour" })).toHaveAttribute("aria-valuenow", "14");
+    fireEvent.keyDown(wheel, { key: "ArrowDown" });
+    expect(wheel).toHaveAttribute("aria-valuenow", "59");
+  });
+
+  it("does not confirm a blocked initial time", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<TimeWheelField label="Time" value="12:20" onChange={onChange}
+      blockedIntervals={[{ startMinute: 740, endMinute: 745 }]} />);
+    await user.click(screen.getByRole("button", { name: "Time" }));
+    expect(screen.getByRole("button", { name: "Set time" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("spinbutton", { name: "Minute" }), { key: "ArrowUp" });
+    await user.click(screen.getByRole("button", { name: "Set time" }));
+    expect(onChange).toHaveBeenCalledWith("12:25");
   });
 
 });

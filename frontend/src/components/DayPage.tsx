@@ -5,6 +5,7 @@ import { api } from "../lib/api";
 import { artwork } from "../artwork";
 import { formatDay, formatExerciseTotal } from "../lib/format";
 import type { DayData, DaySection, Exercise, ExerciseSet, Rotation } from "../lib/types";
+import { clearRestartDrafts, getRestartSnapshot } from "../lib/restartSafety";
 import { useSetDeletion } from "../lib/useSetDeletion";
 import { ExerciseImage } from "./ExerciseImage";
 import { SetTable } from "./SetTable";
@@ -68,6 +69,12 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [openedWorkout, setOpenedWorkout] = useState<{ id: number; browseOnly: boolean } | null>(null);
+  const [move, setMove] = useState<{ kind: string; date: string } | null>(null);
+  useEffect(() => {
+    if (!move) return;
+    const timer = window.setTimeout(() => setMove(null), 10000);
+    return () => window.clearTimeout(timer);
+  }, [move]);
   const [workoutDetailsOpen, setWorkoutDetailsOpen] = useState(false);
   const [startingWorkout, setStartingWorkout] = useState(false);
   const [workoutError, setWorkoutError] = useState("");
@@ -148,7 +155,18 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
     }
   }
 
+  function discardSetDraft() {
+    const { dirty, pendingWrites } = getRestartSnapshot();
+    if (pendingWrites) return false;
+    if (dirty.length && !window.confirm("Discard your unsaved changes?")) return false;
+    if (dirty.length) clearRestartDrafts();
+    return true;
+  }
+
   function openExercisePicker() {
+    if (!discardSetDraft()) return;
+    setAddingTo(null);
+    setEditingSet(null);
     setAddMenuOpen(false);
     setPickerOpen(true);
   }
@@ -166,7 +184,6 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
 
   async function addExerciseToDay(exercise: Exercise) {
     await api.addDayExercise(day, exercise.id);
-    setAddingTo(exercise.id);
     await load();
   }
 
@@ -236,6 +253,10 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
 
   return (
     <main className="page day-page">
+      {move && <div className="move-notice" role="status">
+        <span>{move.kind} moved to {formatDay(move.date, today)}</span>
+        <button className="text-button" onClick={() => { setMove(null); onChooseDay?.(move.date); }}>View day</button>
+      </div>}
       <header className="day-header">
         <button className="day-navigation" aria-label="Previous day" title="Previous day" onClick={onPreviousDay}><ChevronLeft /></button>
         <div><h1><button className="day-title" aria-label="Choose a day" onClick={onOpenCalendar}>{formatDay(day, today)}</button></h1></div>
@@ -244,7 +265,7 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
 
       {loaded && <div className="day-journal-actions"><Suspense fallback={<span className="deferred-loading" role="status">Loading journal…</span>}><DailyJournal day={day} today={today} note={data.dailyNote ?? null} photoCount={data.photoCount ?? 0} onChanged={() => void load()} /></Suspense></div>}
 
-      <ReadState loading={loading} error={error} hasData={loaded} onRetry={() => void load()} loadingText="Loading sets…" />
+      <ReadState loading={loading && !loaded} error={error} hasData={loaded} onRetry={() => void load()} loadingText="Loading sets…" />
 
       {loaded && data.date === day && (day === today || Boolean(data.supplements?.length)) &&
         <Suspense fallback={null}><Supplements key={day} cards={data.supplements ?? []} day={day} today={today} timezone={timezone} onChanged={() => void load()} /></Suspense>}
@@ -253,15 +274,15 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
         <SupplementLibrary day={day} today={today} timezone={timezone} onClose={() => setSupplementLibraryOpen(false)} onChanged={() => void load()} />
       </Suspense>}
 
-      {loaded && !loading && !error && data.sections.length === 0 && !(data.activities?.length) && !(data.workouts?.length) && !data.supplements?.length && (!viewingOffline || (!data.dailyNote && !data.photoCount)) && <div className="empty-state"><picture><source type="image/webp" srcSet={artwork.logo.webp} sizes="76px" /><img className="app-logo empty-logo" src={artwork.logo.src} srcSet={artwork.logo.png} sizes="76px" alt="" /></picture><h2>{viewingOffline ? "No entries in this offline copy." : "No activity recorded"}</h2>{!viewingOffline && <p>Add an exercise, activity, or workout.</p>}</div>}
+      {loaded && !error && data.sections.length === 0 && !(data.activities?.length) && !(data.workouts?.length) && !data.supplements?.length && (!viewingOffline || (!data.dailyNote && !data.photoCount)) && <div className="empty-state"><picture><source type="image/webp" srcSet={artwork.logo.webp} sizes="76px" /><img className="app-logo empty-logo" src={artwork.logo.src} srcSet={artwork.logo.png} sizes="76px" alt="" /></picture><h2>{viewingOffline ? "No entries in this offline copy." : "No activity recorded"}</h2>{!viewingOffline && <p>Add an exercise, activity, or workout.</p>}</div>}
 
       {workoutError && <p className="error" role="alert">{workoutError}</p>}
       {data.activeWorkout && !data.workouts?.some((item) => item.id === data.activeWorkout?.id) && <button className="workout-resume-banner" onClick={() => setOpenedWorkout({ id: data.activeWorkout!.id, browseOnly: viewingOffline })}>{viewingOffline ? "View" : "Resume"} {data.activeWorkout.name} · workout in progress</button>}
       {!!data.workouts?.length && <section className="workout-day-list" aria-label="Workouts">{data.workouts.map((workout) => <button className="workout-summary-card" key={workout.id} onClick={() => setOpenedWorkout({ id: workout.id, browseOnly: viewingOffline })}><div><span className="workout-status">{workout.endedAt ? "Workout" : "In progress"}</span><h2 className="entry-kind-title"><ClipboardList className="entry-kind-icon" aria-hidden="true" /><span>{workout.name}</span></h2><p>{workoutTimeRange(workout.startedAt, workout.endedAt, timezone)}</p><span>{workout.exerciseCount} exercises · {workout.setCount} sets</span></div><span className="workout-open-label">{workout.endedAt || viewingOffline ? "View" : "Resume"}<ChevronRight /></span></button>)}</section>}
-      {openedWorkout && <Suspense fallback={<div role="status">Loading workout…</div>}><WorkoutEditor id={openedWorkout.id} browseOnly={openedWorkout.browseOnly} today={today} timezone={timezone} onClose={() => { setOpenedWorkout(null); void load(); }} onChanged={() => void load()} /></Suspense>}
+      {openedWorkout && <Suspense fallback={<div role="status">Loading workout…</div>}><WorkoutEditor id={openedWorkout.id} onMoved={(date) => { setOpenedWorkout(null); setMove({ kind: "Workout", date }); }} browseOnly={openedWorkout.browseOnly} today={today} timezone={timezone} onClose={() => { setOpenedWorkout(null); void load(); }} onChanged={() => void load()} /></Suspense>}
       {workoutDetailsOpen && <Suspense fallback={null}><WorkoutDetailsForm day={day} today={today} timezone={timezone} onClose={() => setWorkoutDetailsOpen(false)} onSave={async (payload) => { const workout = await api.createWorkout(payload); setWorkoutDetailsOpen(false); setOpenedWorkout({ id: workout.id, browseOnly: viewingOffline }); void load(); }} /></Suspense>}
 
-      {!!data.activities?.length && <section className="activity-card"><h2>Timed activities</h2><div className="activity-entry-list">{data.activities.map((entry) => <ActivityEntryCard key={entry.id} entry={entry} activities={data.activities ?? []} timezone={timezone} onChanged={() => void load()} />)}</div></section>}
+      {!!data.activities?.length && <section className="activity-card"><h2>Timed activities</h2><div className="activity-entry-list">{data.activities.map((entry) => <ActivityEntryCard key={entry.id} today={today} onMoved={(date) => setMove({ kind: "Session", date })} entry={entry} timezone={timezone} onChanged={() => void load()} />)}</div></section>}
 
       {viewingOffline && Boolean(data.sections.length) && <p id="offline-day-sets" className="empty-copy">Connect to Rostam to add sets from Today.</p>}
       {loaded && <div className="exercise-sections">
@@ -271,14 +292,14 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
             setAddingTo((current) => current === section.exercise.id ? null : current);
             await load();
           }}>
-            {section.sets.map((set, index) => editingSet?.id === set.id ? <Suspense key={set.id} fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} existing={set} readOnly={viewingOffline} onDelete={() => removeSet(set)} onSaved={() => void saved()} onCancel={() => setEditingSet(null)} /></Suspense> : <SetRow key={set.id} exercise={section.exercise} set={set} index={index} onEdit={viewingOffline ? undefined : () => { setAddingTo(null); setEditingSet(set); }} onDelete={viewingOffline ? undefined : () => removeSet(set)} />)}
-            {addingTo === section.exercise.id ? <Suspense fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} readOnly={viewingOffline} onSaved={() => void saved()} onCancel={() => setAddingTo(null)} /></Suspense> : <button className="add-set" aria-label="Add set" title="Add set" disabled={viewingOffline} aria-describedby={viewingOffline ? "offline-day-sets" : undefined} onClick={() => { setEditingSet(null); setAddingTo(section.exercise.id); }}><Plus /></button>}
+            {section.sets.map((set, index) => editingSet?.id === set.id ? <Suspense key={set.id} fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} existing={set} readOnly={viewingOffline} onDelete={() => removeSet(set)} onSaved={() => void saved()} onCancel={() => setEditingSet(null)} /></Suspense> : <SetRow key={set.id} exercise={section.exercise} set={set} index={index} onEdit={viewingOffline ? undefined : () => { if (!discardSetDraft()) return; setAddingTo(null); setEditingSet(set); }} onDelete={viewingOffline ? undefined : () => removeSet(set)} />)}
+            {addingTo === section.exercise.id ? <Suspense fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} readOnly={viewingOffline} onSaved={() => void saved()} onCancel={() => setAddingTo(null)} /></Suspense> : <button className="add-set" aria-label="Add set" title="Add set" disabled={viewingOffline} aria-describedby={viewingOffline ? "offline-day-sets" : undefined} onClick={() => { if (!discardSetDraft()) return; setEditingSet(null); setAddingTo(section.exercise.id); }}><Plus /></button>}
         </DayExerciseCard>)}
       </div>}
       {exerciseChoiceError && <p className="error-panel exercise-choice-error" role="alert">Could not add this exercise: {exerciseChoiceError}</p>}
       {rotationPrompt && <Suspense fallback={null}><Modal title="Add this exercise to your active rotation?" onClose={() => { if (!rotationPromptBusy) setRotationPrompt(null); }}><div className="rotation-choice-dialog"><p>{rotationPrompt.exercise.name}</p>{rotationPromptError && <p className="error" role="alert">{rotationPromptError}</p>}<div className="draft-actions"><button type="button" disabled={rotationPromptBusy} onClick={() => void confirmExercise(false)}>Just record it</button><button type="button" className="primary" disabled={rotationPromptBusy} onClick={() => void confirmExercise(true)}>{rotationPromptBusy ? "Adding…" : "Add to rotation"}</button></div></div></Modal></Suspense>}
       {pickerOpen && <Suspense fallback={<div className="deferred-loading" role="status">Loading exercise picker…</div>}><ExercisePicker day={day} today={today} presentIds={presentIds} onClose={() => { setPickerOpen(false); addTriggerRef.current?.focus(); }} onChoose={(exercise) => void chooseExercise(exercise)} /></Suspense>}
-      {activityPickerOpen && <Suspense fallback={<div className="deferred-loading" role="status">Loading activity picker…</div>}><ActivityPicker day={day} timezone={timezone} onClose={() => { setActivityPickerOpen(false); addTriggerRef.current?.focus(); }} onStarted={() => { setActivityPickerOpen(false); addTriggerRef.current?.focus(); void load(); }} /></Suspense>}
+      {activityPickerOpen && <Suspense fallback={<div className="deferred-loading" role="status">Loading activity picker…</div>}><ActivityPicker day={day} timezone={timezone} onClose={() => { setActivityPickerOpen(false); addTriggerRef.current?.focus(); }} onStarted={() => { setActivityPickerOpen(false); addTriggerRef.current?.focus(); window.dispatchEvent(new Event("rostam-activity-change")); void load(); }} /></Suspense>}
       <div className={`day-add-actions${addMenuOpen ? " menu-open" : ""}`} ref={addMenuRef} onKeyDown={handleAddMenuKeyDown}>
         {!viewingOffline && addMenuOpen && <div id="day-add-menu" className="day-add-menu" role="menu" aria-label="Add to day">
           {day === today && <button className="day-add-menu-item" role="menuitem" aria-label="Supplement" onClick={() => {

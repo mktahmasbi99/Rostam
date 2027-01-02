@@ -1,8 +1,7 @@
-import type { Workout, WorkoutSummary, WorkoutPayload, ExerciseSet, Activity, ActivityEntry, ActivityNoteGroup, ActivityNotePage, Backup, BackupSettings, BodyMeasurement, BodyMeasurementPage, BodyMeasurementPayload, Config, DailyNotePage, DailyPhoto, DayData, Exercise, ExerciseCreatePayload, ExerciseHistoryPage, ExerciseRecommendations, ExerciseUpdatePayload, MeasurementTrends, PhotoPage, Profile, ProfilePayload, RestoreResult, Rotation, RotationRecommendation, SetPayload } from "./types";
+import type { Workout, WorkoutSummary, WorkoutPayload, ExerciseSet, Activity, ActivityEntry, ActivityReminder, ActivityNoteGroup, ActivityNotePage, Backup, BackupSettings, BodyMeasurement, BodyMeasurementPage, BodyMeasurementPayload, Config, DailyNotePage, DailyPhoto, DayData, Exercise, ExerciseCreatePayload, ExerciseHistoryPage, ExerciseRecommendations, ExerciseUpdatePayload, MeasurementTrends, PhotoPage, Profile, ProfilePayload, RestoreResult, Rotation, RotationRecommendation, SetPayload } from "./types";
 import { trackWrite } from "./restartSafety";
 import type { SupplementHistory, SupplementIntakePayload, SupplementPayload, SupplementProduct, SupplementStockPayload } from "./types";
-import { getServerReachability, reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError } from "./connectivity";
-import { readOfflineApi } from "./offlineReads";
+import { getServerReachability, reportServerReachability, reportUncertainWrite, requireReachableServer, ServerConnectionError, startReachabilityObservation } from "./connectivity";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }
@@ -11,12 +10,8 @@ export class ApiError extends Error {
 async function request<T>(path: string, init?: RequestInit, options: { clearDraftOnSuccess?: boolean; retryableWrite?: boolean } = {}): Promise<T> {
   const isWrite = Boolean(init?.method && !["GET", "HEAD"].includes(init.method.toUpperCase()));
   if (isWrite) requireReachableServer();
-  const canReadOffline = !isWrite && path !== "/api/config" && path !== "/api/workouts/active";
-  if (canReadOffline && getServerReachability() === "disconnected") {
-    const local = await readOfflineApi(path).catch(() => undefined);
-    init?.signal?.throwIfAborted();
-    if (local !== undefined) return local as T;
-  }
+  const observation = startReachabilityObservation();
+  const isConfig = path === "/api/config";
   const timeout = !isWrite ? AbortSignal.timeout(5000) : undefined;
   const signal = timeout && init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout ?? init?.signal;
   const operation = () => fetch(path, {
@@ -31,29 +26,31 @@ async function request<T>(path: string, init?: RequestInit, options: { clearDraf
     const response = isWrite
     ? await trackWrite(operation, options.clearDraftOnSuccess !== false)
     : await operation();
+    if (isWrite && response.status >= 500 && !options.retryableWrite) {
+      reportUncertainWrite();
+      throw new ServerConnectionError("The save result is uncertain. Reload Rostam to reconcile server data before retrying.");
+    }
     if (!isWrite && [502, 503, 504].includes(response.status)) {
       throw new ServerConnectionError("Rostam’s server is unavailable.");
     }
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       const detail = typeof body.detail === "string" ? body.detail : body.detail?.[0]?.msg;
-      reportServerReachability("reachable");
+      signal?.throwIfAborted();
+      if (isConfig) reportServerReachability("disconnected", observation);
+      else if (getServerReachability() === "reachable") reportServerReachability("reachable", observation);
       throw new ApiError(detail || `Request failed (${response.status})`, response.status);
     }
     const data = response.status === 204 ? undefined : await response.json();
-    reportServerReachability("reachable");
+    signal?.throwIfAborted();
+    if (isConfig || getServerReachability() === "reachable") reportServerReachability("reachable", observation);
     return data as T;
   } catch (caught) {
     if (init?.signal?.aborted) throw caught;
     if (caught instanceof ApiError ||
       !(caught instanceof TypeError || caught instanceof ServerConnectionError || timeout?.aborted ||
-        (!isWrite && caught instanceof SyntaxError))) throw caught;
-    reportServerReachability("disconnected");
-    if (canReadOffline) {
-      const local = await readOfflineApi(path).catch(() => undefined);
-      init?.signal?.throwIfAborted();
-      if (local !== undefined) return local as T;
-    }
+        caught instanceof SyntaxError)) throw caught;
+    reportServerReachability("disconnected", observation);
     if (isWrite && !options.retryableWrite) {
       reportUncertainWrite();
       throw new ServerConnectionError("Connection lost while saving. The change may have reached Rostam; reconnect and refresh the data before deciding whether to retry.");
@@ -70,13 +67,21 @@ const json = (method: string, body?: unknown): RequestInit => ({
 export const api = {
   supplements: (signal?: AbortSignal) => request<SupplementProduct[]>("/api/supplements", { signal }),
   supplement: (id: number, signal?: AbortSignal) => request<SupplementHistory>(`/api/supplements/${id}`, { signal }),
+  uploadSupplementPhoto: (id: number, file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<SupplementProduct>(`/api/supplements/${id}/photo`, { method: "PUT", body: form });
+  },
+  deleteSupplementPhoto: (id: number) => request<void>(`/api/supplements/${id}/photo`, { method: "DELETE" }),
   saveSupplement: (payload: SupplementPayload, id?: number) => id === undefined
     ? request<SupplementProduct>("/api/supplements", json("POST", payload))
     : request<SupplementProduct>(`/api/supplements/${id}`, json("PUT", payload)),
   rateSupplement: (id: number, rating: number | null) =>
     request<void>(`/api/supplements/${id}/rating`, json("PUT", { rating })),
-  restoreSupplement: (id: number) =>
-    request<void>(`/api/supplements/${id}/restore`, json("POST")),
+  archiveSupplement: (id: number) =>
+    request<void>(`/api/supplements/${id}/archive`, json("POST")),
+  restoreSupplement: (id: number, startDate: string) =>
+    request<void>(`/api/supplements/${id}/restore`, json("POST", { startDate })),
   deleteSupplement: (id: number, confirmation: string) =>
     request<void>(`/api/supplements/${id}`, json("DELETE", { confirmation })),
   resetSupplementStock: (id: number, payload: SupplementStockPayload) =>
@@ -104,19 +109,19 @@ export const api = {
       { ...json("POST", payload), signal: AbortSignal.timeout(10000) },
       { retryableWrite: true, clearDraftOnSuccess: false }),
   addWorkoutSet: (id: number, entryId: number, payload: SetPayload) => request<ExerciseSet>(`/api/workouts/${id}/exercises/${entryId}/sets`, json("POST", payload)),
-  rotations: (status: "active" | "archived" | "all" = "active") => request<Rotation[]>(`/api/rotations?status=${status}`),
+  rotations: (status: "active" | "archived" | "all" = "active", day?: string) => request<Rotation[]>(`/api/rotations?status=${status}${day ? `&day=${day}` : ""}`),
   createRotation: (name: string) => request<Rotation>("/api/rotations", json("POST", { name })),
   renameRotation: (id: number, name: string) => request<Rotation>(`/api/rotations/${id}`, json("PATCH", { name })),
   deleteRotation: (id: number) => request<void>(`/api/rotations/${id}`, { method: "DELETE" }),
   archiveRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/archive`, { method: "POST" }),
   restoreRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/restore`, { method: "POST" }),
   setRotationMembers: (id: number, exerciseIds: number[]) => request<Rotation>(`/api/rotations/${id}/members`, json("PUT", { exerciseIds })),
-  activateRotation: (id: number, firstPosition: number) => request<Rotation>(`/api/rotations/${id}/activate`, json("POST", { firstPosition })),
+  skipRotationMember: (rotationId: number, exerciseId: number, payload: { day: string; days: number; workoutId?: number }) =>
+    request<Rotation>(`/api/rotations/${rotationId}/members/${exerciseId}/skip`, json("POST", payload)),
+  activateRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/activate`, json("POST", {})),
   rotationRecommendations: (days: number) => request<RotationRecommendation[]>(`/api/rotation-recommendations?days=${days}`),
   deactivateRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/deactivate`, { method: "POST" }),
-  skipRotation: (id: number) => request<Rotation>(`/api/rotations/${id}/skip-today`, { method: "POST" }),
-  undoRotationSkip: (id: number) => request<Rotation>(`/api/rotations/${id}/skip-today`, { method: "DELETE" }),
-  config: () => request<Config>("/api/config"),
+  config: (signal?: AbortSignal) => request<Config>("/api/config", { signal }),
   profile: () => request<Profile>("/api/profile"),
   updateProfile: (payload: ProfilePayload) => request<Profile>("/api/profile", json("PUT", payload)),
   bodyMeasurements: (options: { beforeDate?: string; beforeId?: number; limit?: number } = {}) => {
@@ -135,14 +140,15 @@ export const api = {
   removeDayExercise: (day: string, exerciseId: number) =>
     request<void>(`/api/days/${day}/exercises/${exerciseId}`, { method: "DELETE" }),
   activities: (status: "active" | "archived" = "active") => request<Activity[]>(`/api/activities?status=${status}`),
+  activityReminder: (signal?: AbortSignal) => request<ActivityReminder>("/api/activity-reminder", { signal }),
   createActivity: (name: string) => request<Activity>("/api/activities", json("POST", { name })),
   updateActivityDefinition: (id: number, name: string) => request<Activity>(`/api/activities/${id}`, json("PATCH", { name })),
   archiveActivity: (id: number) => request<Activity>(`/api/activities/${id}/archive`, { method: "POST" }),
   restoreActivity: (id: number) => request<Activity>(`/api/activities/${id}/restore`, { method: "POST" }),
   deleteActivityDefinition: (id: number, confirmation: string) => request<void>(`/api/activities/${id}`, json("DELETE", { confirmation })),
   startActivity: (id: number, startedAt: string) => request<ActivityEntry>(`/api/activities/${id}/entries`, json("POST", { startedAt })),
-  finishActivity: (id: number, startedAt: string, endedAt: string, note: string) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PATCH", { startedAt, endedAt, note })),
-  updateActivity: (id: number, startedAt: string, endedAt: string, note: string) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PUT", { startedAt, endedAt, note })),
+  finishActivity: (id: number, payload: { startedAt: string; endedAt?: string; durationSeconds?: number; note: string }) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PATCH", payload)),
+  updateActivity: (id: number, payload: { startedAt: string; endedAt?: string; durationSeconds?: number; note: string }) => request<ActivityEntry>(`/api/activity-entries/${id}`, json("PUT", payload)),
   updateActivityNote: (id: number, note: string) => request<ActivityEntry>(`/api/activity-entries/${id}/note`, json("PUT", { note })),
   deleteActivity: (id: number) => request<void>(`/api/activity-entries/${id}`, { method: "DELETE" }),
   activityNotes: (options: { beforeStartedAt?: string; beforeId?: number; limit?: number; activityId?: number } = {}) => {

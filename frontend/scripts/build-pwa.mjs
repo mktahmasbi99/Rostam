@@ -19,9 +19,6 @@ function addStaticTree(item) {
   for (const imported of item.imports ?? []) addStaticTree(frontendManifest[imported]);
 }
 addStaticTree(entry);
-const offlineWorkout = frontendManifest["src/components/WorkoutEditor.tsx"];
-if (!offlineWorkout) throw new Error("Vite manifest has no offline workout editor.");
-addStaticTree(offlineWorkout);
 for (const file of ["manifest.webmanifest", "favicon.png", "icons/icon-192.webp", "icons/icon-512.webp", "icons/apple-touch-icon.png"]) staticFiles.add(file);
 
 const files = [];
@@ -61,24 +58,6 @@ const measuredBytes = await Promise.all(publicFiles.map(async (item) => stat(joi
 const totalPrecacheBytes = measuredBytes.reduce((total, size) => total + size, 0);
 if (totalPrecacheBytes > 1024 * 1024) console.warn(`Essential precache exceeds 1 MiB: ${totalPrecacheBytes} bytes across ${publicFiles.length} files.`);
 
-const offlineFiles = await Promise.all(files.filter((path) => /^(?:assets|exercise-assets)\//.test(relative(dist, path))).map(async (path) => {
-  const contents = await readFile(path);
-  return {
-    url: `/${relative(dist, path)}`,
-    bytes: contents.length,
-    sha256: createHash("sha256").update(contents).digest("hex"),
-  };
-}));
-await writeFile(join(dist, "offline-assets.json"), JSON.stringify({ buildId, files: offlineFiles }));
-
-const offlineAsset = {
-  cachedResponseWillBeUsed: async ({ request, cachedResponse }) => {
-    if (!(await caches.has(self.rostamOfflineAssetCache))) return cachedResponse;
-    const cache = await caches.open(self.rostamOfflineAssetCache);
-    return (await cache.match(request.url, { ignoreVary: true })) ?? cachedResponse;
-  },
-};
-
 const { warnings } = await generateSW({
   globDirectory: dist,
   globPatterns: [],
@@ -91,17 +70,17 @@ const { warnings } = await generateSW({
     {
       urlPattern: ({ url }) => url.origin === self.location.origin && !url.search && /^\/assets\/(?:background|logo)-[\w-]+\.(?:webp|jpe?g|png)$/.test(url.pathname),
       handler: "CacheFirst",
-      options: { cacheName: "rostam-public-artwork", cacheableResponse: { statuses: [200] }, expiration: { maxEntries: 100, maxAgeSeconds: 30 * 24 * 60 * 60 }, plugins: [offlineAsset] },
+      options: { cacheName: "rostam-public-artwork", cacheableResponse: { statuses: [200] }, expiration: { maxEntries: 100, maxAgeSeconds: 30 * 24 * 60 * 60 } },
     },
     {
       urlPattern: ({ url }) => url.origin === self.location.origin && !url.search && /^\/exercise-assets\/[\w-]+\/frame-1\.[a-f0-9]{16}\.png$/.test(url.pathname),
       handler: "CacheFirst",
-      options: { cacheName: "rostam-public-artwork", cacheableResponse: { statuses: [200] }, expiration: { maxEntries: 100, maxAgeSeconds: 30 * 24 * 60 * 60 }, plugins: [offlineAsset] },
+      options: { cacheName: "rostam-public-artwork", cacheableResponse: { statuses: [200] }, expiration: { maxEntries: 100, maxAgeSeconds: 30 * 24 * 60 * 60 } },
     },
     {
       urlPattern: ({ url }) => url.origin === self.location.origin && !url.search && url.pathname.startsWith("/assets/"),
       handler: "CacheFirst",
-      options: { cacheName: "rostam-deferred-code", cacheableResponse: { statuses: [200] }, expiration: { maxEntries: 32, maxAgeSeconds: 30 * 24 * 60 * 60 }, plugins: [offlineAsset] },
+      options: { cacheName: "rostam-deferred-code", cacheableResponse: { statuses: [200] }, expiration: { maxEntries: 32, maxAgeSeconds: 30 * 24 * 60 * 60 } },
     },
   ],
   cleanupOutdatedCaches: true,

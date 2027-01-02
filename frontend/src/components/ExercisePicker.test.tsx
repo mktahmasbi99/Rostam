@@ -2,14 +2,15 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
+import { reportServerReachability } from "../lib/connectivity";
 import type { Exercise } from "../lib/types";
 import { ExercisePicker } from "./ExercisePicker";
 
 vi.mock("../lib/api", () => ({
   api: {
     rotations: vi.fn(),
-    skipRotation: vi.fn(),
-    undoRotationSkip: vi.fn(),
+    skipRotationMember: vi.fn(),
+    day: vi.fn(),
     exercises: vi.fn(),
     exerciseRecommendations: vi.fn(),
     updateRecommendationPause: vi.fn(),
@@ -33,6 +34,7 @@ const exercise: Exercise = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  reportServerReachability("reachable");
   const storage = new Map<string, string>();
   Object.defineProperty(window, "localStorage", {
     configurable: true,
@@ -43,6 +45,7 @@ beforeEach(() => {
     },
   });
   vi.mocked(api.rotations).mockResolvedValue([]);
+  vi.mocked(api.day).mockResolvedValue({ date: "2026-09-17", sections: [], activities: [], workouts: [], supplements: [], dailyNote: null, photoCount: 0 } as never);
   vi.mocked(api.exercises).mockResolvedValue([exercise]);
   vi.mocked(api.exerciseRecommendations).mockResolvedValue({
     groups: [{ muscle: "chest", muscleName: "Chest", lastTrainedDate: "2026-09-01", daysSinceLastTrained: 16, exercises: [{ exercise, lastDoneDate: "2026-09-01", daysSinceLastDone: 16, paused: false }] }],
@@ -54,20 +57,18 @@ beforeEach(() => {
 });
 
 describe("ExercisePicker", () => {
-  it("opens the active rotation and marks its due exercise added today", async () => {
-    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, dueExerciseId: exercise.id, resolvedToday: "completed", members: [{ exercise, lastDoneDate: "2026-09-17", daysSinceLastDone: 0 }] }]);
-    render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[exercise.id]} onChoose={vi.fn()} onClose={vi.fn()} />);
+  it("opens the active rotation and ranks its first selectable exercise next", async () => {
+    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, members: [{ exercise, lastDoneDate: "2026-09-17", daysSinceLastDone: 0 }] }]);
+    render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
     expect(await screen.findByRole("button", { name: "Rotation" })).toHaveClass("selected");
-    expect(screen.getByText("Added today")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Push-ups/ })).toBeDisabled();
-    expect(screen.queryByRole("button", { name: "Skip exercise" })).not.toBeInTheDocument();
+    expect(screen.getByText("Up next")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Push-ups/ })).toBeEnabled();
   });
 
   it("searches the active rotation and reloads its current members when reopened", async () => {
     const squat = { ...exercise, id: 4, name: "Squat" };
     const activeRotation = {
-      id: 1, name: "Morning", active: true, dueExerciseId: exercise.id, duePosition: 0,
-      resolvedToday: null,
+      id: 1, name: "Morning", active: true,
       members: [
         { exercise, position: 0, lastDoneDate: null, daysSinceLastDone: null },
         { exercise: squat, position: 1, lastDoneDate: null, daysSinceLastDone: null },
@@ -81,10 +82,59 @@ describe("ExercisePicker", () => {
     expect(screen.queryByRole("button", { name: /Push-ups/ })).not.toBeInTheDocument();
 
     first.unmount();
-    vi.mocked(api.rotations).mockResolvedValue([{ ...activeRotation, members: [activeRotation.members[1]], dueExerciseId: squat.id }]);
+    vi.mocked(api.rotations).mockResolvedValue([{ ...activeRotation, members: [activeRotation.members[1]] }]);
     render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
     expect(await screen.findByRole("button", { name: /Squat/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Push-ups/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps paused members in the rotation and marks the next selectable member", async () => {
+    const paused = { ...exercise, id: 7, name: "Paused press", recommendationPausedForever: true };
+    const next = { ...exercise, id: 8, name: "Next press" };
+    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, members: [
+      { exercise: paused, lastDoneDate: null, daysSinceLastDone: null, paused: true },
+      { exercise: next, lastDoneDate: null, daysSinceLastDone: null, paused: false },
+    ] }]);
+    render(<ExercisePicker day="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText("Paused press")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Paused press/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Next press/ })).toBeEnabled();
+    expect(screen.getByText("Up next")).toBeInTheDocument();
+  });
+
+  it("explains when every rotation member is ineligible", async () => {
+    vi.mocked(api.rotations).mockResolvedValue([{ id: 1, name: "Morning", active: true, members: [
+      { exercise, lastDoneDate: null, daysSinceLastDone: null, paused: true },
+    ] }]);
+    render(<ExercisePicker day="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
+    expect(await screen.findByText("No exercise is up next")).toBeInTheDocument();
+  });
+
+  it("renames skip and immediately projects the saved order", async () => {
+    const user = userEvent.setup();
+    const second = { ...exercise, id: 4, name: "Squat" };
+    const third = { ...exercise, id: 5, name: "Row" };
+    const before = { id: 1, name: "Morning", active: true, members: [
+      { exercise, lastDoneDate: null, daysSinceLastDone: null },
+      { exercise: second, lastDoneDate: null, daysSinceLastDone: null },
+      { exercise: third, lastDoneDate: null, daysSinceLastDone: null },
+    ] };
+    const after = { ...before, members: [
+      { ...before.members[0], skippedUntil: "2026-09-18" }, before.members[1], before.members[2],
+    ] };
+    vi.mocked(api.rotations).mockResolvedValue([before]);
+    vi.mocked(api.skipRotationMember).mockResolvedValue(after);
+    render(<ExercisePicker day="2026-09-17" today="2026-09-17" presentIds={[]} onChoose={vi.fn()} onClose={vi.fn()} />);
+
+    await user.click(await screen.findByRole("button", { name: /^Skip$/ }));
+    expect(screen.getByRole("spinbutton", { name: "Skip for days" })).toHaveValue(1);
+    expect(screen.getByRole("button", { name: "Save skip" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save skip" }));
+
+    await waitFor(() => expect(document.querySelector(".rotation-result.due strong")).toHaveTextContent("Row"));
+    expect([...document.querySelectorAll(".rotation-result strong")].map((node) => node.textContent)).toEqual(["Row", "Push-ups", "Squat"]);
+    expect(screen.getByRole("button", { name: /Push-ups/ })).toBeEnabled();
   });
 
   it("keeps the library and its measurement filters as the default view", async () => {
@@ -151,15 +201,15 @@ describe("ExercisePicker", () => {
     const splitSquats = { ...exercise, id: 5, name: "Split Squats", primaryMuscle: "quadriceps" };
     vi.mocked(api.exerciseRecommendations).mockResolvedValueOnce({
       groups: [
-        { muscle: "chest", muscleName: "Chest", lastTrainedDate: "2026-09-11", daysSinceLastTrained: 6, exercises: [{ exercise, lastDoneDate: "2026-09-11", daysSinceLastDone: 6, paused: false }] },
-        { muscle: "abs", muscleName: "Abs", lastTrainedDate: "2026-09-13", daysSinceLastTrained: 4, exercises: [{ exercise: sidePlank, lastDoneDate: "2026-09-13", daysSinceLastDone: 4, paused: false }] },
+        { muscle: "chest", muscleName: "Chest", lastTrainedDate: "2026-09-19", daysSinceLastTrained: 6, exercises: [{ exercise, lastDoneDate: "2026-09-19", daysSinceLastDone: 6, paused: false }] },
+        { muscle: "abs", muscleName: "Abs", lastTrainedDate: "2026-09-21", daysSinceLastTrained: 4, exercises: [{ exercise: sidePlank, lastDoneDate: "2026-09-21", daysSinceLastDone: 4, paused: false }] },
         { muscle: "quadriceps", muscleName: "Quadriceps", lastTrainedDate: "2026-09-23", daysSinceLastTrained: 2, exercises: [{ exercise: splitSquats, lastDoneDate: "2026-09-23", daysSinceLastDone: 2, paused: false }, { exercise: squats, lastDoneDate: "2026-09-14", daysSinceLastDone: 11, paused: false }] },
       ],
       unclassified: [],
       neverTried: [],
       allExercises: [
-        { exercise, lastDoneDate: "2026-09-11", daysSinceLastDone: 6, paused: false },
-        { exercise: sidePlank, lastDoneDate: "2026-09-13", daysSinceLastDone: 4, paused: false },
+        { exercise, lastDoneDate: "2026-09-19", daysSinceLastDone: 6, paused: false },
+        { exercise: sidePlank, lastDoneDate: "2026-09-21", daysSinceLastDone: 4, paused: false },
         { exercise: splitSquats, lastDoneDate: "2026-09-23", daysSinceLastDone: 2, paused: false },
         { exercise: squats, lastDoneDate: "2026-09-14", daysSinceLastDone: 11, paused: false },
       ],

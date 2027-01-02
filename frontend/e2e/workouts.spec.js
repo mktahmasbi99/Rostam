@@ -20,7 +20,11 @@ async function addExercise(page, name) {
   await page.getByRole("button", { name: "Add exercise", exact: true }).click();
   const picker = page.getByRole("dialog").last();
   await picker.locator("button.exercise-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).first().click();
-  await expect(page.getByRole("checkbox", { name: "Save set" })).toBeVisible();
+  const card = page.locator(".workout-exercise").filter({ has: page.getByRole("heading", { name: new RegExp(`^\\d+\\. ${name}$`) }) });
+  await expect(card).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "Save set" })).toHaveCount(0);
+  await card.getByRole("button", { name: "Add set", exact: true }).click();
+  await expect(card.getByRole("checkbox", { name: "Save set" })).toBeVisible();
 }
 async function saveReps(page, reps) {
   const count = await page.getByRole("checkbox", { name: /Saved set/ }).count();
@@ -34,6 +38,13 @@ async function saveReps(page, reps) {
 async function cancelDraft(page) {
   const cancel = page.getByRole("button", { name: "Cancel", exact: true });
   if (await cancel.count()) await cancel.click();
+}
+async function reselectExercise(page, name) {
+  await page.getByRole("button", { name: "Add exercise", exact: true }).click();
+  const picker = page.getByRole("dialog").last();
+  await picker.locator("button.exercise-result").filter({ has: page.locator("strong", { hasText: new RegExp(`^${name}$`) }) }).first().click();
+  await expect(page.locator(".workout-exercise").filter({ hasText: name })).toHaveCount(1);
+  await expect(page.getByRole("checkbox", { name: "Save set" })).toHaveCount(0);
 }
 
 for (const width of [390, 1280]) {
@@ -51,6 +62,7 @@ for (const width of [390, 1280]) {
       await expect(page.getByRole("checkbox", { name: "Saved set 1; uncheck to edit" })).toBeVisible();
       await saveReps(page, 8);
       await cancelDraft(page);
+      await reselectExercise(page, "Push-ups");
       await addExercise(page, "Squats");
       await saveReps(page, 12);
       await cancelDraft(page);
@@ -74,6 +86,7 @@ for (const width of [390, 1280]) {
       await expect(page.getByText("2 exercises · 3 sets", { exact: true })).toBeVisible();
       await page.getByRole("button", { name: "Finish workout", exact: true }).click();
       await expect(page.getByText("Recorded workout", { exact: true })).toBeVisible();
+      await reselectExercise(page, "Push-ups");
       const saved = page.getByRole("checkbox", { name: "Saved set 1; uncheck to edit" }).first();
       await saved.click();
       await page.getByLabel("Reps", { exact: true }).fill("13");
@@ -104,8 +117,8 @@ test("backfilled workout preserves the live workout and supports confirmed remov
   await expect(page.getByRole("menuitem", { name: /Start workout/ })).toHaveCount(1);
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
   await page.getByLabel("Workout name").fill("Past gym");
-  const start = await page.getByLabel("Workout start time").inputValue();
-  await page.getByLabel("Workout end time").fill(`${start.slice(0, 10)}T12:00`);
+  await expect(page.getByLabel("Workout start time")).toHaveAttribute("type", "time");
+  await page.getByLabel("Workout end time").fill("12:00");
   await page.getByRole("button", { name: "Save workout", exact: true }).click();
   await expect(page.getByText("Recorded workout", { exact: true })).toBeVisible();
   expect((await (await request.get(`${origin}/api/workouts/active`)).json()).id).toBe(live.id);
@@ -129,30 +142,31 @@ test("backfilled workout preserves the live workout and supports confirmed remov
   expect((await (await request.get(`${origin}/api/workouts`)).json()).items.map((item) => item.id)).toEqual([live.id]);
 });
 
-test("a lost save response retries the same operation without creating another set", async ({ page, request }) => {
+test("an interrupted online save stays locked until reload reconciles the server", async ({ page, request }) => {
   await page.goto(origin);
   await page.getByRole("button", { name: "Add to day" }).click();
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
   await addExercise(page, "Push-ups");
-  const attempts = [];
+  let attempts = 0;
   await page.route("**/api/workouts/*/exercises/*/sets", async (route) => {
-    attempts.push(route.request().postDataJSON());
+    attempts += 1;
     const response = await route.fetch();
-    if (attempts.length === 1) return route.abort("connectionfailed");
+    if (attempts === 1) return route.abort("connectionfailed");
     return route.fulfill({ response });
   });
   await page.getByLabel("Reps", { exact: true }).fill("17");
   await page.getByRole("checkbox", { name: "Save set" }).click();
-  await expect(page.getByText("Pending workout sets (1)", { exact: true })).toHaveCount(1);
+  await expect(page.locator(".workout-exercise-tools[role=alert]")).toContainText("A save result is uncertain.");
   await expect.poll(async () => (await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(1);
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByRole("button", { name: "Reload to reconcile" })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: /In progress .*Resume/ }).click();
   await expect(page.getByLabel("17 reps", { exact: true })).toBeVisible();
-  await expect.poll(() => attempts.length).toBe(2);
-  expect(attempts[1]).toEqual(attempts[0]);
+  expect(attempts).toBe(1);
   expect((await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(1);
 });
 
-test("a failed local save leaves the set form intact", async ({ page, request }) => {
+test("new workout sets go directly to the server without using the local pending store", async ({ page, request }) => {
   await page.goto(origin);
   await page.getByRole("button", { name: "Add to day" }).click();
   await page.getByRole("menuitem", { name: /Start workout/ }).click();
@@ -160,14 +174,57 @@ test("a failed local save leaves the set form intact", async ({ page, request })
   await page.evaluate(() => {
     const add = IDBObjectStore.prototype.add;
     IDBObjectStore.prototype.add = function (...args) {
-      if (this.name === "pendingSets") throw new DOMException("Test disk quota failure", "QuotaExceededError");
+      if (this.name === "pendingSets") throw new Error("New sets must not enter the pending store.");
       return add.apply(this, args);
     };
   });
   await page.getByLabel("Reps", { exact: true }).fill("17");
   await page.getByRole("checkbox", { name: "Save set" }).click();
-  await expect(page.getByRole("alert")).toContainText("Could not save this set on this device.");
-  await expect(page.getByLabel("Reps", { exact: true })).toHaveValue("17");
+  await expect(page.getByLabel("17 reps", { exact: true })).toBeVisible();
   await expect(page.getByText("Saved on this device · Pending sync")).toHaveCount(0);
-  expect((await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(0);
+  expect((await (await request.get(`${origin}/api/workouts/active`)).json()).setCount).toBe(1);
+  expect(await page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open("rostam-workout");
+    open.onsuccess = () => {
+      const read = open.result.transaction("pendingSets").objectStore("pendingSets").getAll();
+      read.onsuccess = () => { open.result.close(); resolve(read.result); };
+      read.onerror = () => reject(read.error);
+    };
+    open.onerror = () => reject(open.error);
+  }))).toHaveLength(0);
+});
+
+test("move a completed session and workout without leaving the selected day", async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { today } = await (await request.get(`${origin}/api/config`)).json();
+  const past = (days) => new Date(Date.parse(today) - days * 86400000).toISOString().slice(0, 10);
+  const activity = await (await request.post(`${origin}/api/activities`, { data: { name: "Grappling" } })).json();
+  const startedAt = `${past(1)}T15:00:00`;
+  const session = await (await request.post(`${origin}/api/activities/${activity.id}/entries`, { data: { startedAt } })).json();
+  await request.patch(`${origin}/api/activity-entries/${session.id}`, { data: { startedAt, durationSeconds: 3600, note: "Guard" } });
+  await request.post(`${origin}/api/workouts`, { data: { name: "Weights", startedAt, endedAt: `${past(1)}T16:00:00` } });
+
+  await page.goto(origin);
+  await page.getByRole("button", { name: "Previous day" }).click();
+  await page.getByRole("button", { name: "Grappling options" }).click();
+  await page.getByRole("menuitem", { name: "Edit session" }).click();
+  await expect(page.getByLabel("Session date")).toHaveValue(past(1));
+  await page.getByLabel("Session date").fill(past(2));
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText(/Session moved to/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Grappling options" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: /Weights/ }).click();
+  await page.getByRole("button", { name: "Edit workout details" }).click();
+  await page.getByLabel("Workout date").fill(past(2));
+  await page.getByRole("button", { name: "Save workout", exact: true }).click();
+  await expect(page.getByText(/Workout moved to/)).toBeVisible();
+  await expect(page.getByRole("button", { name: /Weights/ })).toHaveCount(0);
+  const notice = await page.locator(".move-notice").boundingBox();
+  const add = await page.getByRole("button", { name: "Add to day" }).boundingBox();
+  expect(notice.y + notice.height).toBeLessThan(add.y);
+  await page.getByRole("button", { name: "View day" }).click();
+  await expect(page.getByRole("button", { name: /Weights/ })).toBeVisible();
+  await expect(page.getByText("Guard", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit time for Grappling" })).toContainText("15:00:00–16:00:00");
 });

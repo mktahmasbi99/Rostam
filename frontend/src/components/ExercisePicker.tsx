@@ -1,8 +1,10 @@
 import { ChevronDown, Pause, Plus, Search, Sparkles } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../lib/api";
+import { getServerReachability, subscribeServerReachability } from "../lib/connectivity";
 import { exerciseMuscleLabel } from "../lib/format";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
+import { compareLastDone, projectRotationMembers } from "../lib/recommendationOrder";
 import type { Exercise, ExerciseRecommendations, MeasurementType, RecommendationItem, Rotation } from "../lib/types";
 import { ExerciseEditor } from "./ExerciseEditor";
 import { ExerciseImage } from "./ExerciseImage";
@@ -13,6 +15,8 @@ interface Props {
   day: string;
   today?: string;
   presentIds: number[];
+  rotationPresentIds?: number[];
+  workoutId?: number;
   onChoose: (exercise: Exercise) => void;
   onClose: () => void;
 }
@@ -37,10 +41,7 @@ function muscleLabel(slug: string | null | undefined, recommendations: ExerciseR
 function exerciseRecommendationRuns(recommendations: ExerciseRecommendations): RecommendationRun[] {
   const ordered = [...recommendations.allExercises]
     .filter((item) => item.daysSinceLastDone !== null)
-    .sort((left, right) => {
-      const ageDifference = (right.daysSinceLastDone ?? 0) - (left.daysSinceLastDone ?? 0);
-      return ageDifference || left.exercise.name.toLocaleLowerCase().localeCompare(right.exercise.name.toLocaleLowerCase());
-    });
+    .sort(compareLastDone);
   return ordered.reduce<RecommendationRun[]>((runs, item) => {
     const label = muscleLabel(item.exercise.primaryMuscle, recommendations);
     const previous = runs.at(-1);
@@ -53,9 +54,11 @@ function exerciseRecommendationRuns(recommendations: ExerciseRecommendations): R
   }, []);
 }
 
-export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Props) {
+export function ExercisePicker({ day, today, presentIds, rotationPresentIds = [], workoutId, onChoose, onClose }: Props) {
   const [view, setView] = useState<View>("library");
   const [rotation, setRotation] = useState<Rotation | null>(null);
+  const [standaloneIds, setStandaloneIds] = useState<number[]>([]);
+  const [standaloneIdsLoaded, setStandaloneIdsLoaded] = useState(false);
   const [loadingRotation, setLoadingRotation] = useState(true);
   const [exercises, setExercises] = useState<Exercise[]>([]);
   const [exercisesLoaded, setExercisesLoaded] = useState(false);
@@ -76,6 +79,10 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
   const [creating, setCreating] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [skipTarget, setSkipTarget] = useState<number | null>(null);
+  const [skipDays, setSkipDays] = useState("1");
+  const [savingSkip, setSavingSkip] = useState(false);
+  const reachability = useSyncExternalStore(subscribeServerReachability, getServerReachability, getServerReachability);
   const exerciseSearchController = useRef<AbortController | null>(null);
   const dismissedPauseMenu = useRef(false);
   const restoringPreference = useRef(false);
@@ -83,9 +90,28 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
 
   useEffect(() => {
     let active = true;
-    api.rotations().then((items) => {
+    if (workoutId === undefined) {
+      setStandaloneIds([]);
+      setStandaloneIdsLoaded(true);
+      return;
+    }
+    setStandaloneIdsLoaded(false);
+    api.day(day).then((data) => {
+      if (active) {
+        setStandaloneIds(data.sections.map((section) => section.exercise.id));
+        setStandaloneIdsLoaded(true);
+      }
+    }).catch(() => {
+      if (active) setStandaloneIds([]);
+    });
+    return () => { active = false; };
+  }, [day, workoutId]);
+
+  useEffect(() => {
+    let active = true;
+    api.rotations("active", day).then((items) => {
       if (!active) return;
-      const current = day === today ? items.find((item) => item.active) ?? null : null;
+      const current = items.find((item) => item.active) ?? null;
       setRotation(current);
       if (current) { setView("recommendations"); setRecommendationMode("rotation"); }
       else {
@@ -162,6 +188,28 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
     }
   }
 
+  async function skip(member: Rotation["members"][number]) {
+    const days = Number(skipDays);
+    if (!Number.isSafeInteger(days) || days < 1) { setError("Enter a positive whole number of days."); return; }
+    setSavingSkip(true); setError("");
+    try {
+      setRotation(await api.skipRotationMember(rotation!.id, member.exercise.id, {
+        day, days, ...(workoutId === undefined ? {} : { workoutId }),
+      }));
+      setSkipTarget(null);
+      const eligible = new Date(`${day}T00:00:00Z`);
+      eligible.setUTCDate(eligible.getUTCDate() + days);
+      setNotice(`${member.exercise.name} will be eligible again ${eligible.toISOString().slice(0, 10)}.`);
+    } catch (caught) {
+      if (caught instanceof Error && caught.message.startsWith("Up next changed")) {
+        setSkipTarget(null);
+        const refreshed = await api.rotations("active", day).catch(() => []);
+        setRotation(refreshed.find((item) => item.active) ?? null);
+        setNotice("Up next changed. Review the updated rotation and confirm your choice.");
+      } else setError(caught instanceof Error ? caught.message : "Could not skip this exercise.");
+    } finally { setSavingSkip(false); }
+  }
+
   function recommendationResult(item: RecommendationItem) {
     const alreadyAdded = presentIds.includes(item.exercise.id);
     return <article className="exercise-result-row" key={item.exercise.id}>
@@ -194,7 +242,7 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
         <button type="button" className={recommendationMode === "exercise" ? "selected" : ""} aria-pressed={recommendationMode === "exercise"} onClick={() => selectRecommendationMode("exercise")}>By exercise</button>
         <button type="button" className={recommendationMode === "muscle" ? "selected" : ""} aria-pressed={recommendationMode === "muscle"} onClick={() => selectRecommendationMode("muscle")}>By muscle</button>
       </div>
-      <p className="recommendation-intro">{recommendationMode === "rotation" ? "Your due exercise comes first, followed by the rest of your rotation." : recommendationMode === "exercise" ? "Suggestions are ordered by when you last did each exercise." : "Suggestions are ordered by the muscle groups you have trained least recently."}</p>
+      <p className="recommendation-intro">{recommendationMode === "rotation" ? "Exercises you have never tried come first, followed by those you have not done for the longest." : recommendationMode === "exercise" ? "Suggestions are ordered by when you last did each exercise." : "Suggestions are ordered by the muscle groups you have trained least recently."}</p>
       {recommendationMode === "rotation" && rotation && <label className="search-box rotation-recommendation-search"><Search /><span className="sr-only">Search exercises in {rotation.name}</span><input type="search" placeholder="Search exercises in this rotation" value={rotationQuery} onChange={(event) => setRotationQuery(event.target.value)} /></label>}
       {recommendationMode !== "rotation" && <label className="checkbox-row recommendation-paused"><input type="checkbox" checked={includePaused} onChange={(event) => setIncludePaused(event.target.checked)} />Show paused</label>}
       {notice && <p className="notice" role="status">{notice}</p>}
@@ -204,29 +252,25 @@ export function ExercisePicker({ day, today, presentIds, onChoose, onClose }: Pr
         setOpenPauseId(null);
         if ((event.target as HTMLElement).closest(".exercise-result")) dismissedPauseMenu.current = true;
       }}>
-        {recommendationMode === "rotation" && rotation && <section className="recommendation-group rotation-recommendations"><h3>{rotation.name}</h3>{(() => {
-          const dueIndex = rotation.duePosition ?? rotation.members.findIndex((member) => member.exercise.id === rotation.dueExerciseId);
-          const ordered = dueIndex < 0 ? rotation.members : [...rotation.members.slice(dueIndex), ...rotation.members.slice(0, dueIndex)];
-          const seen = new Map<number, number>();
-          const totals = new Map<number, number>();
-          rotation.members.forEach((member) => totals.set(member.exercise.id, (totals.get(member.exercise.id) ?? 0) + 1));
-          const orderedRows = ordered.map((member) => {
-            const memberPosition = member.position ?? rotation.members.indexOf(member);
-            const occurrence = (seen.get(member.exercise.id) ?? 0) + 1;
-            seen.set(member.exercise.id, occurrence);
-            return { member, memberPosition, occurrence, due: memberPosition === dueIndex };
-          });
+      {recommendationMode === "rotation" && rotation && <section className="recommendation-group rotation-recommendations"><h3>{rotation.name}</h3>{(() => {
+          const presentRotationIds = [...new Set([...presentIds, ...rotationPresentIds, ...standaloneIds])];
+          const orderedRows = projectRotationMembers(rotation.members, day, presentRotationIds);
+          const canSkip = day === today && reachability === "reachable";
+          const upNextId = orderedRows.find((member) => !member.paused && !presentRotationIds.includes(member.exercise.id) &&
+            !(member.skippedUntil && member.skippedUntil > day))?.exercise.id;
           const normalizedQuery = rotationQuery.trim().toLocaleLowerCase();
-          const visibleRows = orderedRows.filter(({ member }) =>
+          const visibleRows = orderedRows.filter((member) =>
             `${member.exercise.name} ${exerciseMuscleLabel(member.exercise)}`.toLocaleLowerCase().includes(normalizedQuery),
           );
-          return visibleRows.length ? visibleRows.map(({ member, memberPosition, occurrence, due }) => {
-            const added = presentIds.includes(member.exercise.id);
-            return <div className={due && day === today ? "rotation-due-row" : undefined} key={member.position ?? memberPosition}>
-              <button className={`exercise-result rotation-result ${due ? "due" : ""} ${due && added ? "muted" : ""}`} disabled={added} onClick={() => choose(member.exercise)}><ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} /><span><strong>{member.exercise.name}{(totals.get(member.exercise.id) ?? 0) > 1 ? ` · ${occurrence}` : ""}</strong><small>{due && <b>Due · </b>}{elapsed(member.daysSinceLastDone, "Last done")}</small>{due && added && <em className="rotation-badge">Added today</em>}{!due && added && <small>Already added</small>}</span></button>
-              {due && day === today && <div className="rotation-skip">{rotation.resolvedToday === "skipped" ? <><strong>Skipped today</strong><button className="secondary" onClick={async () => { try { setRotation(await api.undoRotationSkip(rotation.id)); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not undo skip."); } }}>Undo skip</button></> : !rotation.resolvedToday && <button className="secondary" onClick={async () => { try { setRotation(await api.skipRotation(rotation.id)); } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not skip exercise."); } }}>Skip exercise</button>}</div>}
+          return <>{!upNextId && <p className="empty-copy">No exercise is up next</p>}{visibleRows.length ? visibleRows.map((member) => {
+            const added = presentRotationIds.includes(member.exercise.id);
+            const upNext = member.exercise.id === upNextId;
+            const skipped = member.skippedUntil && member.skippedUntil > day;
+            return <div key={member.exercise.id}>
+              <button className={`exercise-result rotation-result ${upNext ? "due" : ""} ${member.paused ? "muted" : ""}`} disabled={added || member.paused} onClick={() => choose(member.exercise)}><ExerciseImage imageKey={member.exercise.imageKey} name={member.exercise.name} /><span><strong>{member.exercise.name}</strong><small>{elapsed(member.daysSinceLastDone, "Last done")}{member.paused ? " · Paused" : ""}{skipped ? ` · Eligible again ${member.skippedUntil}` : ""}</small>{upNext && <em className="rotation-badge">Up next</em>}{added && <small>Already added</small>}</span></button>
+              {upNext && canSkip && (workoutId === undefined || standaloneIdsLoaded) && <div className="rotation-skip-control">{skipTarget === member.exercise.id ? <form onSubmit={(event) => { event.preventDefault(); void skip(member); }}><label>Skip for days<input aria-label="Skip for days" type="number" min="1" step="1" required value={skipDays} onChange={(event) => setSkipDays(event.target.value)} /></label><button className="primary" disabled={savingSkip}>{savingSkip ? "Saving…" : "Save skip"}</button><button type="button" disabled={savingSkip} onClick={() => setSkipTarget(null)}>Cancel</button></form> : <button type="button" className="secondary" onClick={() => { setSkipDays("1"); setSkipTarget(member.exercise.id); }}>Skip</button>}</div>}
             </div>;
-          }) : <p className="empty-copy">No exercises match your search.</p>;
+          }) : upNextId ? <p className="empty-copy">No exercises match your search.</p> : null}</>;
         })()}</section>}
         {recommendationMode === "exercise"
           ? exerciseRuns.map((run, index) => <section className="recommendation-group" key={`${run.label}-${index}`}><h3>{run.label}</h3>{run.items.map(recommendationResult)}</section>)

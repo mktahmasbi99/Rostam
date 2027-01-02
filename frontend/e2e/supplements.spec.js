@@ -1,10 +1,60 @@
 import { devices, expect, test } from "@playwright/test";
+import sharp from "sharp";
 import { startLedgerFixture } from "./ledger-fixture.mjs";
 
 let ledger;
 test.use({ ...devices["iPhone 14 Pro"], browserName: "chromium", serviceWorkers: "block" });
 test.beforeAll(async () => { ledger = await startLedgerFixture(4188); });
 test.afterAll(async () => { await ledger?.close(); });
+
+test("replace and remove a bottle photo across the library, details and daily cards", async ({ page, request }) => {
+  const { today } = await (await request.get(`${ledger.origin}/api/config`)).json();
+  const created = await request.post(`${ledger.origin}/api/supplements`, { data: {
+    name: "Bottle test", unit: "capsules", amountPerUnit: "100", amountUnit: "mg", startDate: today,
+  } });
+  expect(created.ok()).toBe(true);
+  const image = async (color) => ({
+    name: "bottle.png", mimeType: "image/png",
+    buffer: await sharp({ create: { width: 120, height: 200, channels: 3, background: color } }).png().toBuffer(),
+  });
+  await page.goto(ledger.origin);
+  const cards = page.getByRole("region", { name: "Supplements" });
+  await cards.getByRole("button", { name: "View Bottle test details" }).click();
+  const details = page.getByRole("dialog", { name: "Bottle test", exact: true });
+  await details.getByRole("button", { name: "Add photo" }).click();
+  const editor = page.getByRole("dialog", { name: "Supplement photo" });
+  const gallery = editor.locator('input[type="file"]').nth(1);
+  await gallery.setInputFiles(await image("red"));
+  await expect(editor.getByRole("img", { name: "Photo preview" })).toBeVisible();
+  await editor.getByRole("button", { name: "Cancel preview" }).click();
+  await gallery.setInputFiles(await image("red"));
+  await editor.getByRole("button", { name: "Save photo" }).click();
+  await expect(details.getByRole("img", { name: "Bottle test bottle" })).toBeVisible();
+  const firstSrc = await details.getByRole("img", { name: "Bottle test bottle" }).getAttribute("src");
+  await details.getByRole("button", { name: "Manage photo" }).click();
+  await gallery.setInputFiles(await image("blue"));
+  await editor.getByRole("button", { name: "Save photo" }).click();
+  await expect(details.getByRole("img", { name: "Bottle test bottle" })).not.toHaveAttribute("src", firstSrc);
+  await details.getByRole("button", { name: "Close Bottle test" }).click();
+  await expect(cards.locator(".supplement-photo-thumb")).toBeVisible();
+  await page.getByRole("button", { name: "Add to day" }).click();
+  await page.getByRole("menuitem", { name: "Supplement", exact: true }).click();
+  const library = page.getByRole("dialog", { name: "Supplement library" });
+  await expect(library.locator(".supplement-photo-thumb")).toBeVisible();
+  await library.getByRole("button", { name: /Bottle test/ }).click();
+  await details.getByRole("button", { name: "Manage photo" }).click();
+  await editor.getByRole("button", { name: "Remove photo" }).click();
+  await page.getByRole("dialog", { name: "Remove photo?" }).getByRole("button", { name: "Remove photo", exact: true }).click();
+  await expect(details.getByRole("button", { name: "Add photo" })).toBeVisible();
+  await details.getByRole("button", { name: "Close Bottle test" }).click();
+  await expect(library.locator(".supplement-photo-thumb")).toHaveCount(0);
+  await library.getByRole("button", { name: "Close Supplement library" }).click();
+  await expect(cards.locator(".supplement-photo-thumb")).toHaveCount(0);
+  await cards.getByRole("button", { name: "Log Bottle test intake" }).click();
+  await expect(page.getByRole("dialog", { name: "Log Bottle test intake" })).toBeVisible();
+  const { id } = await created.json();
+  await request.delete(`${ledger.origin}/api/supplements/${id}`, { data: { confirmation: "DELETE" } });
+});
 
 test("create, log, note, and review a supplement at iPhone size", async ({ page, request }) => {
   const { today } = await (await request.get(`${ledger.origin}/api/config`)).json();
@@ -173,3 +223,52 @@ async function setNextMinute(dialog) {
   await dialog.getByRole("spinbutton", { name: "Minute" }).press("ArrowUp");
   await dialog.getByRole("button", { name: "Set time" }).click();
 }
+
+test("stop and resume a brand without losing records or filling the break", async ({ page, request }) => {
+  const { today } = await (await request.get(`${ledger.origin}/api/config`)).json();
+  const shift = (days) => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10);
+  const yesterday = shift(-1);
+  const resumeDate = shift(2);
+  const base = { name: "Whey", unit: "scoops", amountPerUnit: "30", amountUnit: "g",
+    dailyTarget: "1", startDate: yesterday };
+  const olymp = await (await request.post(`${ledger.origin}/api/supplements`, {
+    data: { ...base, brand: "Olymp" },
+  })).json();
+  const optimum = await (await request.post(`${ledger.origin}/api/supplements`, {
+    data: { ...base, brand: "Optimum Nutrition" },
+  })).json();
+  const path = `${ledger.origin}/api/supplements/${olymp.id}`;
+  try {
+    await page.goto(ledger.origin);
+    const cards = page.getByRole("region", { name: "Supplements" });
+    await cards.locator("article").filter({ hasText: "Olymp" }).getByRole("button", { name: "View Whey details" }).click();
+    const detail = page.getByRole("dialog", { name: "Whey", exact: true });
+    await detail.getByRole("button", { name: "Stop taking" }).click();
+    let confirm = page.getByRole("dialog", { name: "Stop taking?" });
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect(cards.locator("article").filter({ hasText: "Olymp" })).toBeVisible();
+    await detail.getByRole("button", { name: "Stop taking" }).click();
+    confirm = page.getByRole("dialog", { name: "Stop taking?" });
+    await confirm.getByRole("button", { name: "Stop taking", exact: true }).click();
+    await expect(detail.getByRole("button", { name: "Resume taking" })).toBeVisible();
+    await detail.getByRole("button", { name: "Log intake" }).click();
+    const intake = page.getByRole("dialog", { name: "Log Whey intake" });
+    await intake.getByRole("button", { name: "Save intake" }).click();
+    await detail.getByRole("button", { name: "Resume taking" }).click();
+    const resume = page.getByRole("dialog", { name: "Resume taking" });
+    await expect(resume.getByLabel("Resume date")).toHaveValue(today);
+    await resume.getByLabel("Resume date").fill(resumeDate);
+    await resume.getByRole("button", { name: "Resume taking", exact: true }).click();
+    await detail.getByRole("button", { name: "Close Whey" }).click();
+    await page.reload();
+    await expect(cards.locator("article").filter({ hasText: "Olymp" })).toContainText("Outside schedule");
+    await expect(cards.locator("article").filter({ hasText: "Optimum Nutrition" }).getByText("Due")).toBeVisible();
+    const current = await (await request.get(`${ledger.origin}/api/days/${today}`)).json();
+    expect(current.supplements.find((c) => c.id === olymp.id)).toMatchObject({ scheduled: false, due: false });
+    const past = await (await request.get(`${ledger.origin}/api/days/${yesterday}`)).json();
+    expect(past.supplements.find((c) => c.id === olymp.id)).toMatchObject({ scheduled: true, quantity: "0" });
+  } finally {
+    await request.delete(path, { data: { confirmation: "DELETE" } });
+    await request.delete(`${ledger.origin}/api/supplements/${optimum.id}`, { data: { confirmation: "DELETE" } });
+  }
+});

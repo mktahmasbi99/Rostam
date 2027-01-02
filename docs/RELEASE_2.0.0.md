@@ -8,7 +8,9 @@ Use the Plus menu to start a workout. Today starts a live workout; choosing a pa
 
 There is one active workout at a time. Starting again opens that workout. Saved exercises, ordering, and sets survive refreshes and app restarts; use its Resume card to continue. A resume banner also appears when viewing another date. Unsaved input stays only on the current screen and is never stored or queued offline.
 
-Workouts have their own cards on the day ledger. Individual exercise cards contain standalone sets only. Exercise history, previous-set suggestions, and exercise recommendations include both kinds of sets. Session sets do not enroll in, advance, or resolve daily rotations, and do not enter rotation lookback suggestions.
+Workouts have their own cards on the day ledger. Individual exercise cards contain standalone sets only. Exercise history, previous-set suggestions, and exercise recommendations include both kinds of sets.
+
+**Current rotation behavior.** Saved workout sets count toward **Last done** in [daily exercise rotations](../README.md#daily-exercise-rotations) and can change **Up next** before the workout ends. They never add exercises to a rotation automatically. The rotation editor's **Look back (days)** selection uses standalone sets only.
 
 Completed workouts and sets can be corrected later. Their timestamps must remain within the workout's interval and cannot be in the future. Workout cards appear on the start date and on additional dates containing their sets. Cross-midnight workouts retain the actual occurrence date of each set. Local times skipped or repeated by daylight saving transitions require an unambiguous time; the API also accepts explicit offsets.
 

@@ -2,7 +2,7 @@ import { ArrowDown, ArrowUp, Check, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../lib/api";
 import { getServerReachability, getWriteOutcomeUncertain, subscribeServerReachability } from "../lib/connectivity";
-import { cacheActiveWorkout, getOfflineWorkout, savePendingSet, subscribeOfflineWorkout, supportsOfflineWorkout, syncWorkoutSets } from "../lib/offlineWorkout";
+import { getOfflineWorkout, subscribeOfflineWorkout } from "../lib/offlineWorkout";
 import { DialogControlsContext } from "./dialogContext";
 import { PendingWorkoutSets } from "./PendingWorkoutSets";
 import { getRestartSnapshot } from "../lib/restartSafety";
@@ -23,12 +23,13 @@ export function WorkoutDetailsForm({ workout, day, today, timezone, onSave, onCl
   onSave: (payload: WorkoutPayload) => Promise<void>; onClose: () => void;
 }) {
   const [name, setName] = useState(workout?.name ?? "");
-  const defaultStart = day === today
-    ? `${day}T${workoutLocalTime(new Date().toISOString(), timezone).slice(11, 16)}`
-    : `${day}T09:00`;
+  const originalDate = workout ? workoutLocalTime(workout.startedAt, timezone).slice(0, 10) : day;
+  const [date, setDate] = useState(originalDate);
   const historical = !workout && day < today;
-  const [start, setStart] = useState(defaultStart);
-  const [end, setEnd] = useState(`${day}T10:00`);
+  const [start, setStart] = useState(() => day === today
+    ? workoutLocalTime(new Date().toISOString(), timezone).slice(11, 16)
+    : "09:00");
+  const [end, setEnd] = useState("10:00");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const saving = useRef(false);
@@ -39,12 +40,17 @@ export function WorkoutDetailsForm({ workout, day, today, timezone, onSave, onCl
       saving.current = true;
       setBusy(true); setError("");
       const payload: WorkoutPayload = { name: name.trim() || "Workout" };
-      if (!workout) payload.startedAt = start;
-      if (historical) payload.endedAt = end;
+      if (workout?.endedAt && date !== originalDate) payload.moveToDate = date;
+      if (!workout) payload.startedAt = `${day}T${start}`;
+      if (historical) payload.endedAt = `${day}T${end}`;
       void onSave(payload).catch((caught) => setError(caught instanceof Error ? caught.message : "Could not save workout.")).finally(() => { saving.current = false; setBusy(false); });
     }}>
       <label>Workout name<input aria-label="Workout name" maxLength={100} placeholder="Workout" value={name} onChange={(event) => setName(event.target.value)} /></label>
-      {historical && <><p className="muted">Times use {timezone}.</p><label>Started<input aria-label="Workout start time" type="datetime-local" value={start} required onChange={(event) => setStart(event.target.value)} /></label><label>Ended<input aria-label="Workout end time" type="datetime-local" value={end} min={start} required onChange={(event) => setEnd(event.target.value)} /></label></>}
+      {workout?.endedAt && <>
+        <label>Workout date<input type="date" required max={today} value={date} onChange={(event) => setDate(event.target.value)} /></label>
+        <p className="muted">Changing the start date moves all exercises and sets with this workout.</p>
+      </>}
+      {historical && <><p className="muted">Times use {timezone}.</p><label>Started<input aria-label="Workout start time" type="time" value={start} required onChange={(event) => setStart(event.target.value)} /></label><label>Ended<input aria-label="Workout end time" type="time" value={end} min={start} required onChange={(event) => setEnd(event.target.value)} /></label></>}
       {error && <p className="error" role="alert">{error}</p>}
       <div className="draft-actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="primary" disabled={busy}>{busy ? "Saving…" : "Save workout"}</button></div>
     </form>
@@ -72,7 +78,7 @@ function WorkoutTimeForm({ workout, timezone, onSave, onClose }: {
       if (workout.endedAt) payload.endedAt = `${endDate}T${end}`;
       void onSave(payload).catch((caught) => setError(caught instanceof Error ? caught.message : "Could not save workout time.")).finally(() => { saving.current = false; setBusy(false); });
     }}>
-      <p className="muted">Times use {timezone}. Dates follow the workout and its active day.</p>
+      <p className="muted">Times use {timezone}. {workout.endedAt && "Change the date in Workout details."}</p>
       <label>Started<input aria-label="Workout start time" type="time" value={start} required onChange={(event) => setStart(event.target.value)} /></label>
       {workout.endedAt && <label>Ended<input aria-label="Workout end time" type="time" value={end} required onChange={(event) => setEnd(event.target.value)} /></label>}
       {error && <p className="error" role="alert">{error}</p>}
@@ -81,8 +87,8 @@ function WorkoutTimeForm({ workout, timezone, onSave, onClose }: {
   </Modal>;
 }
 
-export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initialWorkout, browseOnly = false }: {
-  initialWorkout?: Workout; browseOnly?: boolean; id: number; today: string; timezone: string; onClose: () => void; onChanged: () => void;
+export function WorkoutEditor({ id, today, timezone, onClose, onChanged, onMoved, initialWorkout, browseOnly = false }: {
+  onMoved?: (date: string) => void; initialWorkout?: Workout; browseOnly?: boolean; id: number; today: string; timezone: string; onClose: () => void; onChanged: () => void;
 }) {
   const [workout, setWorkout] = useState<Workout | null>(initialWorkout ?? null);
   const reachability = useSyncExternalStore(subscribeServerReachability, getServerReachability, getServerReachability);
@@ -90,8 +96,6 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
   const { pending } = useSyncExternalStore(subscribeOfflineWorkout, getOfflineWorkout, getOfflineWorkout);
   const offline = reachability !== "reachable";
   const readOnly = browseOnly || offline || uncertain;
-  const queueGeneration = supportsOfflineWorkout ? workout?.ledgerGeneration : undefined;
-  const canQueue = Boolean(!browseOnly && queueGeneration && !uncertain && (!offline || !workout?.endedAt));
   const setOperations = pending.filter((set) => set.workoutId === id && set.ledgerGeneration === workout?.ledgerGeneration);
   const loadVersion = useRef(0);
   const [clockNow, setClockNow] = useState(0);
@@ -122,13 +126,12 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
         return;
       }
       setWorkout(next);
-      if (!browseOnly && getServerReachability() === "reachable" && next.ledgerGeneration && !next.endedAt) void cacheActiveWorkout(next, timezone).catch(() => {});
     } catch (caught) {
       if (!background && version === loadVersion.current) setError(caught instanceof Error ? caught.message : "Could not load workout.");
     } finally {
       if (version === loadVersion.current) setLoading(false);
     }
-  }, [browseOnly, id, timezone]);
+  }, [id]);
   useEffect(() => { if (!initialWorkout) void load(); }, [load, initialWorkout]);
   useEffect(() => {
     const refresh = () => {
@@ -167,21 +170,17 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
     if (existing) {
       setPicker(false);
       requestAnimationFrame(() => document.getElementById(`workout-exercise-${existing.id}`)?.scrollIntoView?.({ block: "center", behavior: "smooth" }));
-      setDraft({ entryId: existing.id }); setDraftKey((value) => value + 1);
       return;
     }
     await mutate(async () => {
       const next = await api.addWorkoutExercise(id, exercise.id);
-      if (!browseOnly && getServerReachability() === "reachable" && next.ledgerGeneration && !next.endedAt) await cacheActiveWorkout(next, timezone).catch(() => {});
       setWorkout(next); setPicker(false);
       const member = next.exercises.find((item) => item.exercise.id === exercise.id)!;
-      setDraft({ entryId: member.id }); setDraftKey((value) => value + 1);
       requestAnimationFrame(() => document.getElementById(`workout-exercise-${member.id}`)?.scrollIntoView?.({ block: "center", behavior: "smooth" }));
     });
   }
   function updateWorkout(next: Workout) {
     setWorkout(next);
-    if (!browseOnly && getServerReachability() === "reachable" && next.ledgerGeneration && !next.endedAt) void cacheActiveWorkout(next, timezone).catch(() => {});
   }
   async function move(index: number, direction: number) {
     if (!workout) return;
@@ -198,7 +197,7 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
           <button className="secondary" onClick={() => window.location.reload()}>Reload to reconcile</button>
         </div>}
         {offline && !uncertain && <div className="workout-exercise-tools">
-          <p role="status">{canQueue ? "Offline · You can log sets in this workout." : "Offline · Workout changes are paused."}</p>
+          <p role="status">Offline · Workout access and changes are paused.</p>
           <button className="secondary" onClick={() => window.dispatchEvent(new Event("rostam-check-connection"))}>Check connection</button>
         </div>}
         <PendingWorkoutSets sets={setOperations.filter((operation) =>
@@ -217,35 +216,34 @@ export function WorkoutEditor({ id, today, timezone, onClose, onChanged, initial
           </DialogControlsContext.Provider>
           <SetTable exercise={entry.exercise} editable>
             {entry.sets.map((set, setIndex) => draft?.existing?.id === set.id ? null : <div key={set.id} className="workout-numbered-set">{set.date !== workoutLocalTime(workout.startedAt, timezone).slice(0, 10) && <time className="workout-set-day">{set.date}</time>}<span className="workout-set-number" aria-label={`Set ${setIndex + 1}`}>{setIndex + 1}</span><SetRow exercise={entry.exercise} set={set} index={setIndex} onEdit={readOnly ? undefined : () => guardDraft(() => { setDraft({ entryId: entry.id, existing: set }); setDraftKey((value) => value + 1); })} onDelete={readOnly ? undefined : async () => { await api.deleteSet(set.id); await refreshSets(); }} /></div>)}
-            {draft?.entryId === entry.id && <fieldset className="dialog-content-controls" disabled={readOnly && (Boolean(draft.existing) || !canQueue)}>
+            {draft?.entryId === entry.id && <fieldset className="dialog-content-controls" disabled={readOnly}>
               <SetForm key={`${entry.id}-${draftKey}`} workout={{ id, entryId: entry.id, startedAt: workout.startedAt, endedAt: workout.endedAt, timezone }}
                 exercise={entry.exercise} day={workoutLocalTime(workout.startedAt, timezone).slice(0, 10)} existing={draft.existing}
-                offline={offline} prefillVersion={entry.sets.length} saveWorkoutSet={queueGeneration ? async (payload) => {
-                  await savePendingSet({ ledgerGeneration: queueGeneration, workoutId: id, workoutName: workout.name,
-                    entryId: entry.id, exerciseName: entry.exercise.name, payload, timezone });
-                  if (getServerReachability() === "reachable") {
-                    void syncWorkoutSets().then(() => { void load(true); onChanged(); }).catch(() => {});
-                  }
-                } : undefined}
+                offline={offline} prefillVersion={entry.sets.length}
                 onSaved={() => {
                   const editing = Boolean(draft.existing);
                   setDraft(editing ? null : { entryId: entry.id });
                   setDraftKey((value) => value + 1);
-                  if (editing || !queueGeneration) void refreshSets();
+                  void refreshSets();
                 }}
                 onCancel={() => setDraft(null)} onDelete={draft.existing ? async () => { await api.deleteSet(draft.existing!.id); setDraft(null); await refreshSets(); } : undefined} />
             </fieldset>}
-            {draft?.entryId !== entry.id && <button className="add-set" disabled={busy || (readOnly && !canQueue) || Boolean(entry.exercise.archivedAt)} onClick={() => guardDraft(() => { setDraft({ entryId: entry.id }); setDraftKey((value) => value + 1); })}><Plus />Add set</button>}
+            {draft?.entryId !== entry.id && <button className="add-set" disabled={busy || readOnly || Boolean(entry.exercise.archivedAt)} onClick={() => guardDraft(() => { setDraft({ entryId: entry.id }); setDraftKey((value) => value + 1); })}><Plus />Add set</button>}
           </SetTable>
           {entry.exercise.archivedAt && <p className="muted">Restore this exercise in the library to add sets.</p>}
         </section>)}</div>
         {!workout.exercises.length && <div className="empty-state"><h3>Your workout starts here</h3><p>Add an exercise, log your sets, then move to the next exercise.</p></div>}
-        <div className="workout-actions"><button disabled={busy || readOnly} onClick={() => guardDraft(() => { setDraft(null); setPicker(true); })}><Plus />Add exercise</button>{!workout.endedAt && <button className="primary" disabled={busy || readOnly || !workout.setCount || setOperations.some((set) => !set.error)} onClick={() => guardDraft(() => mutate(async () => { setDraft(null); setWorkout(await api.finishWorkout(id)); void cacheActiveWorkout(null, timezone).catch(() => {}); }))}><Check />Finish workout</button>}<button className="workout-delete" disabled={busy || readOnly} onClick={() => setConfirmation({ title: workout.setCount ? "Delete workout?" : "Discard empty workout?", message: workout.setCount ? "This permanently deletes the workout and all its saved sets." : "This workout has no saved sets.", action: () => mutate(async () => { await api.deleteWorkout(id, true); if (!workout.endedAt) void cacheActiveWorkout(null, timezone).catch(() => {}); onClose(); }) })}><Trash2 />{workout.setCount ? "Delete workout" : "Discard workout"}</button></div>
+        <div className="workout-actions"><button disabled={busy || readOnly} onClick={() => guardDraft(() => { setDraft(null); setPicker(true); })}><Plus />Add exercise</button>{!workout.endedAt && <button className="primary" disabled={busy || readOnly || !workout.setCount || setOperations.some((set) => !set.error)} onClick={() => guardDraft(() => mutate(async () => { setDraft(null); setWorkout(await api.finishWorkout(id)); }))}><Check />Finish workout</button>}<button className="workout-delete" disabled={busy || readOnly} onClick={() => setConfirmation({ title: workout.setCount ? "Delete workout?" : "Discard empty workout?", message: workout.setCount ? "This permanently deletes the workout and all its saved sets." : "This workout has no saved sets.", action: () => mutate(async () => { await api.deleteWorkout(id, true); onClose(); }) })}><Trash2 />{workout.setCount ? "Delete workout" : "Discard workout"}</button></div>
       </>}
     </div>
     <DialogControlsContext.Provider value={readOnly}>
-    {picker && <ExercisePicker day={today} today={today} presentIds={[]} onClose={() => setPicker(false)} onChoose={(exercise) => void chooseExercise(exercise)} />}
-    {details && workout && <WorkoutDetailsForm workout={workout} day={today} today={today} timezone={timezone} onClose={() => setDetails(false)} onSave={async (payload) => { updateWorkout(await api.updateWorkout(id, payload)); setDetails(false); onChanged(); }} />}
+    {picker && <ExercisePicker day={today} today={today} presentIds={[]} rotationPresentIds={workout?.exercises.map((entry) => entry.exercise.id) ?? []} workoutId={id} onClose={() => setPicker(false)} onChoose={(exercise) => void chooseExercise(exercise)} />}
+    {details && workout && <WorkoutDetailsForm workout={workout} day={today} today={today} timezone={timezone} onClose={() => setDetails(false)} onSave={async (payload) => {
+      const saved = await api.updateWorkout(id, payload);
+      updateWorkout(saved);
+      setDetails(false);
+      if (payload.moveToDate) onMoved?.(payload.moveToDate);
+      onChanged(); }} />}
     {editingTime && workout && <WorkoutTimeForm workout={workout} timezone={timezone} onClose={() => setEditingTime(false)} onSave={async (payload) => { updateWorkout(await api.updateWorkout(id, payload)); setEditingTime(false); onChanged(); }} />}
     </DialogControlsContext.Provider>
     {confirmation && <Modal title={confirmation.title} onClose={() => setConfirmation(null)}><p>{confirmation.message}</p><div className="draft-actions"><button onClick={() => setConfirmation(null)}>Cancel</button><button className="primary" onClick={() => { const action = confirmation.action; setConfirmation(null); void action(); }}>Confirm</button></div></Modal>}

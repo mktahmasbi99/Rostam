@@ -4,7 +4,8 @@ const today = "2026-10-25";
 const config = { today, timezone: "Europe/Warsaw", version: "1.0.0" };
 
 async function installApiRoutes(page, { failFirstConfig = false } = {}) {
-  let failConfig = failFirstConfig;
+  let failNextConfig = failFirstConfig;
+  let configUnavailable = false;
   let savedNote = "Server note";
   let writes = 0;
   let interruptNextWrite = false;
@@ -12,7 +13,7 @@ async function installApiRoutes(page, { failFirstConfig = false } = {}) {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     if (path === "/api/config") {
-      if (failConfig) { failConfig = false; await route.abort(); return; }
+      if (failNextConfig || configUnavailable) { failNextConfig = false; await route.abort(); return; }
       await route.fulfill({ json: config });
       return;
     }
@@ -30,8 +31,8 @@ async function installApiRoutes(page, { failFirstConfig = false } = {}) {
     await route.fulfill({ json: [] });
   });
   return {
-    failConfig() { failConfig = true; },
-    restoreConfig() { failConfig = false; },
+    failConfig() { configUnavailable = true; },
+    restoreConfig() { configUnavailable = false; },
     interruptWrite() { interruptNextWrite = true; },
     get writes() { return writes; },
   };
@@ -56,14 +57,48 @@ test("recovers from startup and live disconnection without losing a draft or sen
   await expect(note).toBeDisabled();
   await expect(note).toHaveValue("Unsaved text stays in this tab");
 
+  let stalledRoute;
+  await page.route("**/api/config", (route) => { stalledRoute = route; }, { times: 1 });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(() => Boolean(stalledRoute)).toBe(true);
   api.restoreConfig();
   await page.getByRole("button", { name: "Check connection" }).click();
   await expect(page.locator(".connection-banner")).toHaveCount(0);
+  await stalledRoute.abort().catch(() => {});
   await expect(note).toBeEnabled();
   await expect(note).toHaveValue("Unsaved text stays in this tab");
   expect(api.writes).toBe(0);
   await context.close();
 });
+
+for (const onlineEvent of [true, false]) {
+  test(`recovers automatically ${onlineEvent ? "on the online event" : "with foreground polling"}`, async ({ browser }) => {
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    const page = await context.newPage();
+    const api = await installApiRoutes(page);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Open daily note" }).click();
+    const note = page.getByRole("textbox", { name: "Note" });
+    await note.fill("Keep this draft through reconnect");
+
+    api.failConfig();
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await expect(page.locator(".connection-banner")).toContainText("Rostam is disconnected");
+    await expect(note).toBeDisabled();
+
+    api.restoreConfig();
+    if (onlineEvent) {
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect(note).toBeEnabled({ timeout: 3000 });
+    } else {
+      await expect(note).toBeEnabled({ timeout: 8000 });
+    }
+    await expect(page.locator(".connection-banner")).toHaveCount(0);
+    await expect(note).toHaveValue("Keep this draft through reconnect");
+    expect(api.writes).toBe(0);
+    await context.close();
+  });
+}
 
 test("reconciles an interrupted save by reload and never replays it", async ({ browser }) => {
   const context = await browser.newContext({ serviceWorkers: "block" });
