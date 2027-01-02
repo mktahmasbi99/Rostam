@@ -6,7 +6,7 @@ import type { SupplementCard, SupplementHistory, SupplementIntake, SupplementPro
 import { workoutLocalTime } from "../lib/workoutTime";
 import { Modal } from "./Modal";
 import { ReadState } from "./ReadState";
-import { SupplementForm, SupplementIntakeForm, SupplementNoteForm, SupplementProductForm, SupplementRatingForm, SupplementStockForm } from "./SupplementForms";
+import { SupplementForm, SupplementIntakeForm, SupplementNoteForm, SupplementProductForm, SupplementRatingForm, SupplementResumeForm, SupplementStockForm } from "./SupplementForms";
 
 interface DayContext {
   day: string;
@@ -154,7 +154,7 @@ export function Supplements({ cards, ...context }: DayContext & { cards: Supplem
           </div>
           <button className="icon-button" disabled={browsingOffline} aria-label={`Log ${card.name} intake`} title="Log intake" onClick={() => setSelected({ card, view: "intake" })}><Plus /></button>
         </div>
-        <small>{productLabel(card)}{card.archived && " · Archived"}</small>
+        <small>{productLabel(card)}{!card.scheduled && " · Outside schedule"}</small>
         <div className="supplement-card-total">
           <strong>{card.quantity}{card.dailyTarget && ` / ${card.dailyTarget}`} {card.unit}</strong>
           {card.due && <span className="supplement-due">Due</span>}
@@ -183,22 +183,34 @@ export function SupplementLibrary({ onClose, ...context }: DayContext & { onClos
       <button className="primary" disabled={browsingOffline} onClick={() => setAdding(true)}><Plus aria-hidden="true" />Add supplement</button>
       {status}
       {data?.length === 0 && <p>No supplements yet.</p>}
-      {data?.map((product) => <button className="supplement-library-row" key={product.id} onClick={() => setSelected(product)}>
+      {data && <>
+      <h3>Active</h3>
+      {!data.some((product) => !product.archived) && <p>No active supplements.</p>}
+      {data.filter((product) => !product.archived).map((product) => <button className="supplement-library-row" key={product.id} onClick={() => setSelected(product)}>
         <SupplementPhoto product={product} />
         <span>
           <strong>{product.name}</strong>
           <small>{productLabel(product)}</small>
-          {product.archived && <small>Archived</small>}
         </span>
         <ChevronRight aria-hidden="true" />
       </button>)}
+      {data.some((product) => product.archived) && <details className="archived-activity-results">
+        <summary>Inactive</summary>
+        <div>{data.filter((product) => product.archived).map((product) =>
+          <button className="supplement-library-row" key={product.id} onClick={() => setSelected(product)}>
+            <SupplementPhoto product={product} />
+            <span><strong>{product.name}</strong><small>{productLabel(product)}</small></span>
+            <ChevronRight aria-hidden="true" />
+          </button>)}</div>
+      </details>}
+      </>}
     </div>
     {adding && <SupplementProductForm today={context.today} onClose={() => setAdding(false)} onSaved={() => { setAdding(false); changed(); }} />}
     {selected && <SupplementDetails {...context} product={selected} onClose={() => setSelected(null)} onChanged={changed} />}
   </Modal>;
 }
 
-type DetailEditor = { kind: "intake"; intake?: SupplementIntake } | { kind: "product" | "rating" | "stock" | "restore" | "photo" };
+type DetailEditor = { kind: "intake"; intake?: SupplementIntake } | { kind: "product" | "rating" | "stock" | "stop" | "restore" | "photo" };
 
 function SupplementDetails({ product: initialProduct, onClose, ...context }: DayContext & {
   product: SupplementProduct;
@@ -227,12 +239,14 @@ function SupplementDetails({ product: initialProduct, onClose, ...context }: Day
     </>}>
     {status}
     {data && <div className="supplement-stack">
-      <p className="supplement-product-label">{productLabel(product)}{product.archived && " · Archived"}</p>
+      <p className="supplement-product-label">{productLabel(product)}{product.archived && " · Inactive"}</p>
       <SupplementPhoto product={product} large />
       <div className="supplement-actions">
         <button disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: "photo" })}>{product.photoRevision ? "Manage photo" : "Add photo"}</button>
         <button className="primary" disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: "intake" })}><Plus aria-hidden="true" />Log intake</button>
-        {product.archived && <button disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: "restore" })}>Restore supplement</button>}
+        <button disabled={browsingOffline || blocked} onClick={() => setEditor({ kind: product.archived ? "restore" : "stop" })}>
+          {product.archived ? "Resume taking" : "Stop taking"}
+        </button>
       </div>
       <div className="supplement-card-heading">
         <p>Rating · {product.rating === null ? "Unrated" : `${product.rating} / 5 stars`}</p>
@@ -277,9 +291,10 @@ function SupplementDetails({ product: initialProduct, onClose, ...context }: Day
     {editor?.kind === "rating" && <SupplementRatingForm {...actions} product={product} />}
     {editor?.kind === "photo" && <SupplementPhotoEditor product={product} {...actions} />}
     {editor?.kind === "stock" && data && <SupplementStockForm {...context} {...actions} product={product} stock={data.stock} />}
-    {editor?.kind === "restore" && <SupplementForm {...actions} title="Restore supplement" saveLabel="Restore supplement" save={() => api.restoreSupplement(product.id)}>
-      <p>Restore {product.name} to its schedule?</p>
+    {editor?.kind === "stop" && <SupplementForm {...actions} title="Stop taking?" saveLabel="Stop taking" save={() => api.archiveSupplement(product.id)}>
+      <p>Stop taking {product.name} today? Automatic cards and reminders will stop. Your past schedule, intakes, notes, photos, rating, stock and product details will be preserved.</p>
     </SupplementForm>}
+    {editor?.kind === "restore" && <SupplementResumeForm {...actions} product={product} today={context.today} />}
     {notebookOpen && data && <SupplementNotebook product={product} notes={data.notes} {...context} status={status} blocked={blocked} onClose={() => setNotebookOpen(false)} onChanged={changed} />}
   </Modal>;
 }

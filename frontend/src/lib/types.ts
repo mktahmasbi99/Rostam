@@ -173,6 +173,7 @@ export interface SupplementCard extends SupplementProduct {
   quantity: string;
   amount: string;
   note: string | null;
+  scheduled: boolean;
   due: boolean;
 }
 

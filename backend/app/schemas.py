@@ -110,6 +110,12 @@ class SupplementProduct(BaseModel):
     photoRevision: str | None
 
 
+class SupplementResume(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    startDate: date | None = None
+
+
 class SupplementStockWrite(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

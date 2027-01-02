@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from io import BytesIO
 
 import pytest
@@ -278,7 +278,8 @@ def test_supplement_notes_archive_restore_and_backup(client, database):
     assert (card["note"], card["quantity"]) == ("Note without intake", "0")
     assert off_day in client.get("/api/calendar/2026-11").json()["activeDates"]
     assert client.post(f"{path}/archive").status_code == 204
-    assert client.get(f"/api/days/{today}").json()["supplements"] == []
+    current = client.get(f"/api/days/{today}").json()["supplements"][0]
+    assert current["archived"] and current["quantity"] == "0.5" and not current["due"]
     assert client.get(f"/api/days/{off_day}").json()["supplements"][0]["archived"]
     library = client.get("/api/supplements").json()
     assert library[0]["rating"] == 4 and library[0]["archived"]
@@ -358,3 +359,150 @@ def test_product_settings_preserve_rating_and_legacy_form(client):
     assert (edited["brand"], edited["rating"], edited["form"]) == ("Corrected", 4, "Powder")
     assert client.put(f"{path}/rating", json={"rating": None}).status_code == 204
     assert client.get(path).json()["product"]["rating"] is None
+
+
+def test_supplement_breaks_keep_empty_days_and_manual_records(client, database, monkeypatch):
+    def clock(value):
+        monkeypatch.setattr(
+            database,
+            "now_local",
+            lambda: datetime.fromisoformat(value).replace(tzinfo=database.settings.timezone),
+        )
+
+    def cards(day):
+        return {card["id"]: card for card in client.get(f"/api/days/{day}").json()["supplements"]}
+
+    clock("2027-01-01T10:00")
+    base = {**PRODUCT, "startDate": "2027-01-01", "intervalDays": 1}
+    olymp = client.post("/api/supplements", json={**base, "brand": "Olymp"}).json()["id"]
+    optimum = client.post("/api/supplements", json={**base, "brand": "Optimum Nutrition"}).json()[
+        "id"
+    ]
+    path = f"/api/supplements/{olymp}"
+    clock("2027-01-11T00:01")
+    assert client.post(f"{path}/archive").status_code == 204
+    assert client.post(f"{path}/archive").status_code == 400
+    assert olymp not in cards("2027-01-11")
+    assert cards("2027-01-05")[olymp]["quantity"] == "0"
+    assert cards("2027-01-10")[olymp]["scheduled"]
+    clock("2027-01-15T00:10")
+    assert (
+        client.post(
+            f"{path}/intakes", json={"takenAt": "2027-01-15T00:05", "quantity": "1"}
+        ).status_code
+        == 204
+    )
+    assert client.put(f"{path}/notes/2027-01-15", json={"body": "Manual"}).status_code == 204
+    manual = cards("2027-01-15")[olymp]
+    assert (manual["quantity"], manual["note"], manual["scheduled"], manual["due"]) == (
+        "1",
+        "Manual",
+        False,
+        False,
+    )
+    clock("2027-02-01T00:01")
+    assert client.post(f"{path}/restore", json={"startDate": "2027-01-10"}).status_code == 400
+    assert client.post(f"{path}/restore", json={"startDate": "2027-02-01"}).status_code == 204
+    assert client.post(f"{path}/restore").status_code == 400
+    for day in range(11, 32):
+        day_cards = cards(f"2027-01-{day:02}")
+        assert day_cards[optimum]["scheduled"]
+        assert (olymp in day_cards) == (day == 15)
+    assert cards("2027-02-01")[olymp]["due"]
+    assert cards("2027-01-05")[olymp]["scheduled"]
+    backup = database.create_backup("on-demand")
+    clock("2027-02-04T12:00")
+    assert client.post(f"{path}/archive").status_code == 204
+    assert client.post(f"{path}/restore", json={"startDate": "2027-02-08"}).status_code == 204
+    clock("2027-02-08T12:00")
+    assert olymp not in cards("2027-02-06")
+    assert cards("2027-02-08")[olymp]["due"] is True
+    database.restore_backup(backup["id"], "RESTORE")
+    assert cards("2027-02-04")[olymp]["scheduled"]
+    assert olymp not in cards("2027-01-16")
+    assert client.request("DELETE", path, json={"confirmation": "DELETE"}).status_code == 204
+    with database.connect() as connection:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM supplement_schedule_periods WHERE product_id=?", (olymp,)
+            ).fetchone()[0]
+            == 0
+        )
+    assert cards("2027-01-05")[optimum]["scheduled"]
+
+
+def test_schedule_edits_keep_history_and_target_changes_keep_cadence(client, database, monkeypatch):
+    def clock(day):
+        monkeypatch.setattr(
+            database,
+            "now_local",
+            lambda: datetime(2027, 1, day, 12, tzinfo=database.settings.timezone),
+        )
+
+    def cards(day):
+        with database.connect() as connection:
+            return database._supplements_for_day(connection, date(2027, 1, day))
+
+    clock(1)
+    payload = {**PRODUCT, "startDate": "2027-01-01", "intervalDays": 3}
+    product = client.post("/api/supplements", json=payload).json()
+    path = f"/api/supplements/{product['id']}"
+    clock(5)
+    payload["dailyTarget"] = "2"
+    assert client.put(path, json=payload).status_code == 200
+    assert cards(4)[0]["dailyTarget"] == "0.8"
+    assert cards(5) == []
+    assert cards(7)[0]["dailyTarget"] == "2"
+    clock(8)
+    payload["intervalDays"] = 2
+    assert client.put(path, json=payload).status_code == 200
+    assert cards(7)[0]["scheduled"]
+    assert cards(8)[0]["scheduled"]
+    assert cards(9) == []
+    assert cards(10)[0]["scheduled"]
+    payload["dailyTarget"] = None
+    assert client.put(path, json=payload).status_code == 200
+    assert cards(8)[0]["dailyTarget"] is None
+    assert cards(10)[0]["scheduled"]
+    assert client.post(f"{path}/archive").status_code == 204
+    assert cards(8) == []
+    assert client.post(f"{path}/restore", json={"startDate": "2027-01-12"}).status_code == 204
+    assert cards(10) == []
+    assert cards(12)[0]["scheduled"]
+    assert client.post(f"{path}/archive").status_code == 204
+    assert cards(12) == []
+    assert client.post(f"{path}/restore", json={"startDate": "2027-01-15"}).status_code == 204
+    assert cards(12) == []
+    assert cards(15)[0]["scheduled"]
+
+
+def test_schedule_migration_uses_local_archive_date(client, database, monkeypatch):
+    base = {**PRODUCT, "startDate": "2027-01-01", "intervalDays": 2}
+    active = client.post("/api/supplements", json=base).json()["id"]
+    stopped = client.post("/api/supplements", json=base).json()["id"]
+    empty = client.post("/api/supplements", json={**base, "startDate": "2027-02-01"}).json()["id"]
+    with database.connect() as connection, connection:
+        connection.execute("DROP TABLE supplement_schedule_periods")
+        connection.execute("DELETE FROM schema_migrations WHERE version=22")
+        connection.execute(
+            "UPDATE supplement_products SET archived_at=? WHERE id IN (?, ?)",
+            ("2027-01-10T23:30:00+00:00", stopped, empty),
+        )
+    database.migrate()
+    database.migrate()
+    with database.connect() as connection:
+        periods = connection.execute(
+            "SELECT product_id, start_date, end_date, anchor_date, interval_days, daily_target "
+            "FROM supplement_schedule_periods ORDER BY product_id"
+        ).fetchall()
+    assert [tuple(row) for row in periods] == [
+        (active, "2027-01-01", None, "2027-01-01", 2, "0.8"),
+        (stopped, "2027-01-01", "2027-01-11", "2027-01-01", 2, "0.8"),
+    ]
+    monkeypatch.setattr(
+        database, "now_local", lambda: datetime(2027, 2, 1, tzinfo=database.settings.timezone)
+    )
+    assert stopped in {c["id"] for c in client.get("/api/days/2027-01-09").json()["supplements"]}
+    assert stopped not in {
+        c["id"] for c in client.get("/api/days/2027-01-11").json()["supplements"]
+    }

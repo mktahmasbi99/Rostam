@@ -223,3 +223,52 @@ async function setNextMinute(dialog) {
   await dialog.getByRole("spinbutton", { name: "Minute" }).press("ArrowUp");
   await dialog.getByRole("button", { name: "Set time" }).click();
 }
+
+test("stop and resume a brand without losing records or filling the break", async ({ page, request }) => {
+  const { today } = await (await request.get(`${ledger.origin}/api/config`)).json();
+  const shift = (days) => new Date(Date.parse(today) + days * 86400000).toISOString().slice(0, 10);
+  const yesterday = shift(-1);
+  const resumeDate = shift(2);
+  const base = { name: "Whey", unit: "scoops", amountPerUnit: "30", amountUnit: "g",
+    dailyTarget: "1", startDate: yesterday };
+  const olymp = await (await request.post(`${ledger.origin}/api/supplements`, {
+    data: { ...base, brand: "Olymp" },
+  })).json();
+  const optimum = await (await request.post(`${ledger.origin}/api/supplements`, {
+    data: { ...base, brand: "Optimum Nutrition" },
+  })).json();
+  const path = `${ledger.origin}/api/supplements/${olymp.id}`;
+  try {
+    await page.goto(ledger.origin);
+    const cards = page.getByRole("region", { name: "Supplements" });
+    await cards.locator("article").filter({ hasText: "Olymp" }).getByRole("button", { name: "View Whey details" }).click();
+    const detail = page.getByRole("dialog", { name: "Whey", exact: true });
+    await detail.getByRole("button", { name: "Stop taking" }).click();
+    let confirm = page.getByRole("dialog", { name: "Stop taking?" });
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect(cards.locator("article").filter({ hasText: "Olymp" })).toBeVisible();
+    await detail.getByRole("button", { name: "Stop taking" }).click();
+    confirm = page.getByRole("dialog", { name: "Stop taking?" });
+    await confirm.getByRole("button", { name: "Stop taking", exact: true }).click();
+    await expect(detail.getByRole("button", { name: "Resume taking" })).toBeVisible();
+    await detail.getByRole("button", { name: "Log intake" }).click();
+    const intake = page.getByRole("dialog", { name: "Log Whey intake" });
+    await intake.getByRole("button", { name: "Save intake" }).click();
+    await detail.getByRole("button", { name: "Resume taking" }).click();
+    const resume = page.getByRole("dialog", { name: "Resume taking" });
+    await expect(resume.getByLabel("Resume date")).toHaveValue(today);
+    await resume.getByLabel("Resume date").fill(resumeDate);
+    await resume.getByRole("button", { name: "Resume taking", exact: true }).click();
+    await detail.getByRole("button", { name: "Close Whey" }).click();
+    await page.reload();
+    await expect(cards.locator("article").filter({ hasText: "Olymp" })).toContainText("Outside schedule");
+    await expect(cards.locator("article").filter({ hasText: "Optimum Nutrition" }).getByText("Due")).toBeVisible();
+    const current = await (await request.get(`${ledger.origin}/api/days/${today}`)).json();
+    expect(current.supplements.find((c) => c.id === olymp.id)).toMatchObject({ scheduled: false, due: false });
+    const past = await (await request.get(`${ledger.origin}/api/days/${yesterday}`)).json();
+    expect(past.supplements.find((c) => c.id === olymp.id)).toMatchObject({ scheduled: true, quantity: "0" });
+  } finally {
+    await request.delete(path, { data: { confirmation: "DELETE" } });
+    await request.delete(`${ledger.origin}/api/supplements/${optimum.id}`, { data: { confirmation: "DELETE" } });
+  }
+});

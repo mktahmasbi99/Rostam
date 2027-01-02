@@ -11,6 +11,17 @@ export interface SupplementEditorActions {
   onSaved: () => void;
 }
 
+export function SupplementResumeForm({ product, today, ...actions }: SupplementEditorActions & {
+  product: SupplementProduct;
+  today: string;
+}) {
+  return <SupplementForm title="Resume taking" saveLabel="Resume taking" {...actions}
+    save={(fields) => api.restoreSupplement(product.id, field(fields, "startDate"))}>
+    <p>Resume {product.name} with its previous target and interval. The cadence starts on the selected date.</p>
+    <label>Resume date<input name="startDate" type="date" defaultValue={today} required /></label>
+  </SupplementForm>;
+}
+
 export function SupplementForm({ title, saveLabel, onClose, onSaved, save, children, remove }: SupplementEditorActions & {
   title: string;
   saveLabel: string;

@@ -74,8 +74,10 @@ export const api = {
     : request<SupplementProduct>(`/api/supplements/${id}`, json("PUT", payload)),
   rateSupplement: (id: number, rating: number | null) =>
     request<void>(`/api/supplements/${id}/rating`, json("PUT", { rating })),
-  restoreSupplement: (id: number) =>
-    request<void>(`/api/supplements/${id}/restore`, json("POST")),
+  archiveSupplement: (id: number) =>
+    request<void>(`/api/supplements/${id}/archive`, json("POST")),
+  restoreSupplement: (id: number, startDate: string) =>
+    request<void>(`/api/supplements/${id}/restore`, json("POST", { startDate })),
   deleteSupplement: (id: number, confirmation: string) =>
     request<void>(`/api/supplements/${id}`, json("DELETE", { confirmation })),
   resetSupplementStock: (id: number, payload: SupplementStockPayload) =>

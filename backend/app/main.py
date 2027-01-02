@@ -49,6 +49,7 @@ from .schemas import (
     SupplementIntakeWrite,
     SupplementProduct,
     SupplementRatingWrite,
+    SupplementResume,
     SupplementStockWrite,
     SupplementWrite,
     WorkoutDelete,
@@ -270,8 +271,8 @@ def archive_supplement(product_id: int) -> None:
 
 
 @app.post("/api/supplements/{product_id}/restore", status_code=204)
-def restore_supplement(product_id: int) -> None:
-    database.archive_supplement(product_id, False)
+def restore_supplement(product_id: int, payload: SupplementResume | None = None) -> None:
+    database.archive_supplement(product_id, False, payload.startDate if payload else None)
 
 
 @app.put("/api/supplements/{product_id}/stock", status_code=204)

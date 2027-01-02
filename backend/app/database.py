@@ -78,7 +78,7 @@ SEED_EXERCISES = (
 
 BACKUP_APP_ID = "rostam"
 BACKUP_FORMAT_VERSION = 1
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 MUSCLE_GROUPS = (
     ("abs", "Abs"),
     ("back", "Back"),
@@ -937,6 +937,45 @@ class RostamDatabase:
                     INSERT INTO schema_migrations(version) VALUES (21);
                     COMMIT;
                 """)
+            if not connection.execute(
+                "SELECT 1 FROM schema_migrations WHERE version = 22"
+            ).fetchone():
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute("""
+                        CREATE TABLE supplement_schedule_periods (
+                            id INTEGER PRIMARY KEY,
+                            product_id INTEGER NOT NULL REFERENCES supplement_products(id)
+                                ON DELETE CASCADE,
+                            start_date TEXT NOT NULL, end_date TEXT,
+                            anchor_date TEXT NOT NULL,
+                            interval_days INTEGER NOT NULL CHECK(interval_days > 0),
+                            daily_target TEXT,
+                            CHECK(end_date IS NULL OR end_date > start_date),
+                            UNIQUE(product_id, start_date)
+                        )
+                    """)
+                    connection.execute("""
+                        CREATE UNIQUE INDEX idx_supplement_open_period
+                        ON supplement_schedule_periods(product_id) WHERE end_date IS NULL
+                    """)
+                    for row in connection.execute("SELECT * FROM supplement_products"):
+                        end = (
+                            self._supplement_date(row["archived_at"])
+                            if row["archived_at"]
+                            else None
+                        )
+                        if end is None or end > row["start_date"]:
+                            self._insert_supplement_period(
+                                connection,
+                                row["id"],
+                                row["start_date"],
+                                end,
+                                row["start_date"],
+                                row["interval_days"],
+                                row["daily_target"],
+                            )
+                    connection.execute("INSERT INTO schema_migrations(version) VALUES (22)")
             connection.execute(
                 """
                 INSERT OR IGNORE INTO backup_metadata(
@@ -2458,6 +2497,50 @@ class RostamDatabase:
                 )
             ]
 
+    @staticmethod
+    def _insert_supplement_period(
+        connection: sqlite3.Connection,
+        product_id: int,
+        start: str,
+        end: str | None,
+        anchor: str,
+        interval: int,
+        target: str | None,
+    ) -> None:
+        if end is not None and end <= start:
+            raise DomainError("A schedule period must end after it starts.")
+        if connection.execute(
+            """SELECT 1 FROM supplement_schedule_periods WHERE product_id=?
+               AND (end_date IS NULL OR end_date > ?)
+               AND (? IS NULL OR start_date < ?)""",
+            (product_id, start, end, end),
+        ).fetchone():
+            raise DomainError("Supplement schedule periods cannot overlap.")
+        connection.execute(
+            """INSERT INTO supplement_schedule_periods
+               (product_id, start_date, end_date, anchor_date, interval_days, daily_target)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (product_id, start, end, anchor, interval, target),
+        )
+
+    @staticmethod
+    def _close_supplement_period(connection: sqlite3.Connection, period: sqlite3.Row, day: str):
+        if day <= period["start_date"]:
+            connection.execute(
+                "DELETE FROM supplement_schedule_periods WHERE id=?", (period["id"],)
+            )
+        else:
+            connection.execute(
+                "UPDATE supplement_schedule_periods SET end_date=? WHERE id=?", (day, period["id"])
+            )
+
+    @staticmethod
+    def _open_supplement_period(connection: sqlite3.Connection, product_id: int):
+        return connection.execute(
+            "SELECT * FROM supplement_schedule_periods WHERE product_id=? AND end_date IS NULL",
+            (product_id,),
+        ).fetchone()
+
     def save_supplement(self, payload, product_id: int | None = None) -> dict:
         name, unit, amount_unit = (
             payload.name.strip(),
@@ -2479,6 +2562,7 @@ class RostamDatabase:
         form = payload.form.strip()
         now = self._utc_now()
         with self.connect() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             if product_id is None:
                 product_id = connection.execute(
                     """INSERT INTO supplement_products(
@@ -2487,7 +2571,37 @@ class RostamDatabase:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (*values, form, payload.rating, now, now),
                 ).lastrowid
+                self._insert_supplement_period(
+                    connection, product_id, values[7], None, values[7], values[6], values[5]
+                )
             else:
+                previous = self._supplement_row(connection, product_id)
+                target, interval, start = values[5:8]
+                if previous["archived_at"] is None and (
+                    target != previous["daily_target"]
+                    or interval != previous["interval_days"]
+                    or start != previous["start_date"]
+                ):
+                    period = self._open_supplement_period(connection, product_id)
+                    if period is None:
+                        raise DomainError("Active supplement has no schedule period.")
+                    today = self.today().isoformat()
+                    start_changed = start != previous["start_date"]
+                    interval_changed = interval != previous["interval_days"]
+                    anchor = (
+                        start
+                        if start_changed
+                        else max(today, period["start_date"])
+                        if interval_changed
+                        else period["anchor_date"]
+                    )
+                    effective = (
+                        max(today, start) if start_changed else max(today, period["start_date"])
+                    )
+                    self._close_supplement_period(connection, period, today)
+                    self._insert_supplement_period(
+                        connection, product_id, effective, None, anchor, interval, target
+                    )
                 connection.execute(
                     """UPDATE supplement_products SET name=?, brand=?, unit=?,
                         amount_per_unit=?, amount_unit=?, daily_target=?, interval_days=?,
@@ -2512,10 +2626,42 @@ class RostamDatabase:
             ).rowcount:
                 raise DomainError("Supplement product not found.")
 
-    def archive_supplement(self, product_id: int, archived: bool) -> None:
-        now = self._utc_now()
+    def archive_supplement(
+        self, product_id: int, archived: bool, resume_date: date | None = None
+    ) -> None:
         with self.connect() as connection, connection:
-            self._supplement_row(connection, product_id)
+            connection.execute("BEGIN IMMEDIATE")
+            local_now = self.now_local()
+            today = local_now.date()
+            now = local_now.astimezone(UTC).isoformat(timespec="microseconds")
+            product = self._supplement_row(connection, product_id)
+            if archived == (product["archived_at"] is not None):
+                raise DomainError(
+                    "Supplement is already stopped."
+                    if archived
+                    else "Supplement is already active."
+                )
+            if archived:
+                period = self._open_supplement_period(connection, product_id)
+                if period is None:
+                    raise DomainError("Active supplement has no schedule period.")
+                self._close_supplement_period(connection, period, today.isoformat())
+            else:
+                start = (resume_date or today).isoformat()
+                if start < self._supplement_date(product["archived_at"]):
+                    raise DomainError("Resume date cannot be before the stop date.")
+                self._insert_supplement_period(
+                    connection,
+                    product_id,
+                    start,
+                    None,
+                    start,
+                    product["interval_days"],
+                    product["daily_target"],
+                )
+                connection.execute(
+                    "UPDATE supplement_products SET start_date=? WHERE id=?", (start, product_id)
+                )
             connection.execute(
                 "UPDATE supplement_products SET archived_at=?, updated_at=? WHERE id=?",
                 (now if archived else None, now, product_id),
@@ -2655,33 +2801,42 @@ class RostamDatabase:
             for row in self._supplement_intakes_between(connection, day, day + timedelta(days=1)):
                 totals[row["product_id"]] += Decimal(row["quantity"])
             cards = []
+            periods = {
+                period["product_id"]: period
+                for period in connection.execute(
+                    """SELECT * FROM supplement_schedule_periods
+                       WHERE start_date <= ? AND (end_date IS NULL OR end_date > ?)""",
+                    (day.isoformat(), day.isoformat()),
+                )
+            }
             for row in connection.execute(
                 "SELECT * FROM supplement_products ORDER BY name COLLATE NOCASE, brand, id"
             ):
                 product_id = row["id"]
-                elapsed = (day - date.fromisoformat(row["start_date"])).days
+                period = periods.get(product_id)
+                elapsed = (day - date.fromisoformat(period["anchor_date"])).days if period else -1
                 scheduled = (
-                    row["archived_at"] is None
-                    and elapsed >= 0
-                    and elapsed % row["interval_days"] == 0
+                    period is not None and elapsed >= 0 and elapsed % period["interval_days"] == 0
                 )
-                if today and row["archived_at"] is not None:
-                    continue
                 if not scheduled and product_id not in totals and product_id not in notes:
                     continue
                 quantity = totals[product_id]
+                target = period["daily_target"] if period else None
                 cards.append(
                     {
                         **self._supplement_product(row),
+                        "dailyTarget": target,
+                        "intervalDays": period["interval_days"] if period else row["interval_days"],
                         "quantity": format(quantity.normalize(), "f"),
                         "amount": format(
                             (quantity * Decimal(row["amount_per_unit"])).normalize(), "f"
                         ),
                         "note": notes.get(product_id),
+                        "scheduled": scheduled,
                         "due": today
                         and scheduled
-                        and row["daily_target"] is not None
-                        and quantity < Decimal(row["daily_target"]),
+                        and target is not None
+                        and quantity < Decimal(target),
                     }
                 )
         return cards
