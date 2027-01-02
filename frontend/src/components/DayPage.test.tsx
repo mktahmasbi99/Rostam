@@ -336,3 +336,25 @@ describe("DayPage exercise notes", () => {
     expect(await screen.findByRole("heading", { name: "Push-ups" })).toBeInTheDocument();
   });
 });
+
+it("keeps a set draft when switching cards is cancelled", async () => {
+  const user = userEvent.setup();
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  vi.mocked(api.config).mockResolvedValue({ today: "2026-09-17", timezone: "Europe/Warsaw", version: "1" });
+  vi.mocked(api.prefill).mockResolvedValue({ source: "defaults", time: null, repetitions: null, durationMinutes: null, durationSeconds: null, holdMinutes: null, holdSeconds: null, resistanceKind: "bodyweight", weightKg: null });
+  vi.mocked(api.day).mockResolvedValue({
+    date: "2026-09-17",
+    sections: [exercise, { ...exercise, id: 4, name: "Squats" }].map((item, index) => ({
+      exercise: item, displayOrder: index + 1, total: 0, sets: [],
+    })),
+  });
+  render(<DayPage day="2026-09-17" today="2026-09-17" onOpenCalendar={vi.fn()} onPreviousDay={vi.fn()} onNextDay={vi.fn()} />);
+  const buttons = await screen.findAllByRole("button", { name: "Add set" });
+  await user.click(buttons[0]);
+  const reps = await screen.findByLabelText("Reps", { exact: true });
+  await user.type(reps, "8");
+  await user.click(screen.getByRole("button", { name: "Add set" }));
+  expect(confirm).toHaveBeenCalled();
+  expect(reps).toHaveValue(8);
+  confirm.mockRestore();
+});

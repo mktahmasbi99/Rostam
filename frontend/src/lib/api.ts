@@ -26,6 +26,10 @@ async function request<T>(path: string, init?: RequestInit, options: { clearDraf
     const response = isWrite
     ? await trackWrite(operation, options.clearDraftOnSuccess !== false)
     : await operation();
+    if (isWrite && response.status >= 500 && !options.retryableWrite) {
+      reportUncertainWrite();
+      throw new ServerConnectionError("The save result is uncertain. Reload Rostam to reconcile server data before retrying.");
+    }
     if (!isWrite && [502, 503, 504].includes(response.status)) {
       throw new ServerConnectionError("Rostam’s server is unavailable.");
     }
@@ -45,7 +49,7 @@ async function request<T>(path: string, init?: RequestInit, options: { clearDraf
     if (init?.signal?.aborted) throw caught;
     if (caught instanceof ApiError ||
       !(caught instanceof TypeError || caught instanceof ServerConnectionError || timeout?.aborted ||
-        (!isWrite && caught instanceof SyntaxError))) throw caught;
+        caught instanceof SyntaxError)) throw caught;
     reportServerReachability("disconnected", observation);
     if (isWrite && !options.retryableWrite) {
       reportUncertainWrite();

@@ -64,3 +64,10 @@ describe("API connectivity contract", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
+
+it("locks writes after an ambiguous server error", async () => {
+  reportServerReachability("reachable");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("Gateway timeout", { status: 504 })));
+  await expect(api.updateDailyNote("2026-10-25", "note")).rejects.toThrow(/uncertain/i);
+  expect(getWriteOutcomeUncertain()).toBe(true);
+});

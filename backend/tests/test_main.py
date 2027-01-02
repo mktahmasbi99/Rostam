@@ -640,3 +640,19 @@ def test_backup_upload_failures_remove_temporary_files(
         asyncio.run(handler(confirmation, upload))
     assert upload.closed
     assert not list(database.path.parent.glob(f"{prefix}*.sqlite3"))
+
+
+def test_rejects_cross_origin_mutations_and_oversized_upload(database, monkeypatch):
+    monkeypatch.setattr(main, "database", database)
+    client = TestClient(main.app)
+    response = client.post("/api/backups/on-demand", headers={"Origin": "https://evil.example"})
+    assert response.status_code == 403
+    response = client.post(
+        "/api/backups/restore-upload",
+        headers={
+            "Content-Type": "multipart/form-data; boundary=x",
+            "Content-Length": str(111 * 1024 * 1024),
+        },
+        content=b"",
+    )
+    assert response.status_code == 413

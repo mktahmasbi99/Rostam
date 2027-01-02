@@ -5,6 +5,7 @@ import { api } from "../lib/api";
 import { artwork } from "../artwork";
 import { formatDay, formatExerciseTotal } from "../lib/format";
 import type { DayData, DaySection, Exercise, ExerciseSet, Rotation } from "../lib/types";
+import { clearRestartDrafts, getRestartSnapshot } from "../lib/restartSafety";
 import { useSetDeletion } from "../lib/useSetDeletion";
 import { ExerciseImage } from "./ExerciseImage";
 import { SetTable } from "./SetTable";
@@ -154,7 +155,18 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
     }
   }
 
+  function discardSetDraft() {
+    const { dirty, pendingWrites } = getRestartSnapshot();
+    if (pendingWrites) return false;
+    if (dirty.length && !window.confirm("Discard your unsaved changes?")) return false;
+    if (dirty.length) clearRestartDrafts();
+    return true;
+  }
+
   function openExercisePicker() {
+    if (!discardSetDraft()) return;
+    setAddingTo(null);
+    setEditingSet(null);
     setAddMenuOpen(false);
     setPickerOpen(true);
   }
@@ -280,8 +292,8 @@ export function DayPage({ day, today, timezone = "Europe/Warsaw", onOpenCalendar
             setAddingTo((current) => current === section.exercise.id ? null : current);
             await load();
           }}>
-            {section.sets.map((set, index) => editingSet?.id === set.id ? <Suspense key={set.id} fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} existing={set} readOnly={viewingOffline} onDelete={() => removeSet(set)} onSaved={() => void saved()} onCancel={() => setEditingSet(null)} /></Suspense> : <SetRow key={set.id} exercise={section.exercise} set={set} index={index} onEdit={viewingOffline ? undefined : () => { setAddingTo(null); setEditingSet(set); }} onDelete={viewingOffline ? undefined : () => removeSet(set)} />)}
-            {addingTo === section.exercise.id ? <Suspense fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} readOnly={viewingOffline} onSaved={() => void saved()} onCancel={() => setAddingTo(null)} /></Suspense> : <button className="add-set" aria-label="Add set" title="Add set" disabled={viewingOffline} aria-describedby={viewingOffline ? "offline-day-sets" : undefined} onClick={() => { setEditingSet(null); setAddingTo(section.exercise.id); }}><Plus /></button>}
+            {section.sets.map((set, index) => editingSet?.id === set.id ? <Suspense key={set.id} fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} existing={set} readOnly={viewingOffline} onDelete={() => removeSet(set)} onSaved={() => void saved()} onCancel={() => setEditingSet(null)} /></Suspense> : <SetRow key={set.id} exercise={section.exercise} set={set} index={index} onEdit={viewingOffline ? undefined : () => { if (!discardSetDraft()) return; setAddingTo(null); setEditingSet(set); }} onDelete={viewingOffline ? undefined : () => removeSet(set)} />)}
+            {addingTo === section.exercise.id ? <Suspense fallback={<div className="deferred-loading" role="status">Loading set editor…</div>}><SetForm exercise={section.exercise} day={day} readOnly={viewingOffline} onSaved={() => void saved()} onCancel={() => setAddingTo(null)} /></Suspense> : <button className="add-set" aria-label="Add set" title="Add set" disabled={viewingOffline} aria-describedby={viewingOffline ? "offline-day-sets" : undefined} onClick={() => { if (!discardSetDraft()) return; setEditingSet(null); setAddingTo(section.exercise.id); }}><Plus /></button>}
         </DayExerciseCard>)}
       </div>}
       {exerciseChoiceError && <p className="error-panel exercise-choice-error" role="alert">Could not add this exercise: {exerciseChoiceError}</p>}

@@ -146,10 +146,6 @@ class RestoreConfirmation(BaseModel):
     confirmation: str
 
 
-class ImportConfirmation(BaseModel):
-    confirmation: str
-
-
 class BackupSettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

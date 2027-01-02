@@ -17,7 +17,7 @@ const RotationsPage = lazy(() => import("./components/RotationsPage").then((modu
 const CalendarPage = lazy(() => import("./components/CalendarPage").then((module) => ({ default: module.CalendarPage })));
 import { usePwaInstall } from "./hooks/usePwaInstall";
 import { api } from "./lib/api";
-import { getRestartSnapshot } from "./lib/restartSafety";
+import { clearRestartDrafts, getRestartSnapshot } from "./lib/restartSafety";
 import type { ActivityReminder, Config } from "./lib/types";
 import { artwork } from "./artwork";
 import { getServerReachability, getWriteOutcomeUncertain, reportServerReachability, subscribeServerReachability } from "./lib/connectivity";
@@ -196,11 +196,21 @@ export default function App() {
     </Modal>}
   </DialogControlsContext.Provider>;
 
+  function navigate(action: () => void) {
+    const { dirty, pendingWrites } = getRestartSnapshot();
+    if (pendingWrites) return;
+    if (dirty.length && !window.confirm("Discard your unsaved changes?")) return;
+    if (dirty.length) clearRestartDrafts();
+    action();
+  }
+
   const goToToday = () => {
     if (!config) return;
-    setSelectedDay(config.today);
-    setTab("today");
-    setCalendarOpen(false);
+    navigate(() => {
+      setSelectedDay(config.today);
+      setTab("today");
+      setCalendarOpen(false);
+    });
   };
   let reminderDismissed = false;
   try { reminderDismissed = Boolean(activityReminder && window.localStorage.getItem("rostam-activity-reminder-dismissed") === activityReminder.cutoffDate); } catch { /* Storage can be unavailable in private browsing. */ }
@@ -231,12 +241,12 @@ export default function App() {
         timezone={config.timezone}
         onOpenCalendar={() => setCalendarOpen(true)}
         viewingOffline={false}
-        onPreviousDay={() => setSelectedDay(shiftDay(selectedDay || config.today, -1))}
-        onNextDay={() => setSelectedDay(shiftDay(selectedDay || config.today, 1))}
-        onChooseDay={(day) => setSelectedDay(day)}
+        onPreviousDay={() => navigate(() => setSelectedDay(shiftDay(selectedDay || config.today, -1)))}
+        onNextDay={() => navigate(() => setSelectedDay(shiftDay(selectedDay || config.today, 1)))}
+        onChooseDay={(day) => navigate(() => setSelectedDay(day))}
       />}
       {tab === "notes" && <NotesPage />}
-      {tab === "photos" && <PhotosPage today={config.today} onChooseDay={(day) => { setSelectedDay(day); setTab("today"); }} />}
+      {tab === "photos" && <PhotosPage today={config.today} onChooseDay={(day) => navigate(() => { setSelectedDay(day); setTab("today"); })} />}
       {tab === "measurements" && <MeasurementsPage today={config.today} />}
       {tab === "exercises" && <ExercisesPage />}
       {tab === "activities" && <ActivitiesPage />}
@@ -244,17 +254,17 @@ export default function App() {
       {tab === "settings" && <SettingsPage config={config} pwaInstall={pwaInstall} themePreference={themePreference} onThemePreferenceChange={changeThemePreference} connected={reachability === "reachable" && !uncertainWrite} />}
       </Suspense></DeferredBoundary>
     </div>
-    {calendarOpen && <DeferredBoundary key="calendar"><Suspense fallback={<div className="deferred-loading" role="status">Loading calendar…</div>}><CalendarPage today={config.today} onChooseDay={(day) => { setSelectedDay(day); setTab("today"); setCalendarOpen(false); }} onClose={() => setCalendarOpen(false)} /></Suspense></DeferredBoundary>}
+    {calendarOpen && <DeferredBoundary key="calendar"><Suspense fallback={<div className="deferred-loading" role="status">Loading calendar…</div>}><CalendarPage today={config.today} onChooseDay={(day) => navigate(() => { setSelectedDay(day); setTab("today"); setCalendarOpen(false); })} onClose={() => setCalendarOpen(false)} /></Suspense></DeferredBoundary>}
     </fieldset>
     <nav className="bottom-nav" aria-label="Primary navigation">
       <button aria-label="Today" title="Today" className={tab === "today" ? "active" : ""} onClick={goToToday}><ListChecks /></button>
-      <button aria-label="Exercises" title="Exercises" className={tab === "exercises" ? "active" : ""} onClick={() => { setTab("exercises"); setCalendarOpen(false); }}><Dumbbell /></button>
-      <button aria-label="Activities" title="Activities" className={tab === "activities" ? "active" : ""} onClick={() => { setTab("activities"); setCalendarOpen(false); }}><Activity /></button>
-      <button aria-label="Rotations" title="Rotations" className={tab === "rotations" ? "active" : ""} onClick={() => { setTab("rotations"); setCalendarOpen(false); }}><RotateCw /></button>
-      <button aria-label="Notes" title="Notes" className={tab === "notes" ? "active" : ""} onClick={() => { setTab("notes"); setCalendarOpen(false); }}><NotebookPen /></button>
-      <button aria-label="Photos" title="Photos" className={tab === "photos" ? "active" : ""} onClick={() => { setTab("photos"); setCalendarOpen(false); }}><Images /></button>
-      <button aria-label="Measurements" title="Measurements" className={tab === "measurements" ? "active" : ""} onClick={() => { setTab("measurements"); setCalendarOpen(false); }}><Ruler /></button>
-      <button aria-label="Settings" title="Settings" className={tab === "settings" ? "active" : ""} onClick={() => { setTab("settings"); setCalendarOpen(false); }}><Settings /></button>
+      <button aria-label="Exercises" title="Exercises" className={tab === "exercises" ? "active" : ""} onClick={() => navigate(() => { setTab("exercises"); setCalendarOpen(false); })}><Dumbbell /></button>
+      <button aria-label="Activities" title="Activities" className={tab === "activities" ? "active" : ""} onClick={() => navigate(() => { setTab("activities"); setCalendarOpen(false); })}><Activity /></button>
+      <button aria-label="Rotations" title="Rotations" className={tab === "rotations" ? "active" : ""} onClick={() => navigate(() => { setTab("rotations"); setCalendarOpen(false); })}><RotateCw /></button>
+      <button aria-label="Notes" title="Notes" className={tab === "notes" ? "active" : ""} onClick={() => navigate(() => { setTab("notes"); setCalendarOpen(false); })}><NotebookPen /></button>
+      <button aria-label="Photos" title="Photos" className={tab === "photos" ? "active" : ""} onClick={() => navigate(() => { setTab("photos"); setCalendarOpen(false); })}><Images /></button>
+      <button aria-label="Measurements" title="Measurements" className={tab === "measurements" ? "active" : ""} onClick={() => navigate(() => { setTab("measurements"); setCalendarOpen(false); })}><Ruler /></button>
+      <button aria-label="Settings" title="Settings" className={tab === "settings" ? "active" : ""} onClick={() => navigate(() => { setTab("settings"); setCalendarOpen(false); })}><Settings /></button>
     </nav>
     </>}
     </div>

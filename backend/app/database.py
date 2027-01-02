@@ -11,7 +11,6 @@ import uuid
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from io import BytesIO
@@ -183,18 +182,12 @@ class RostamDatabase:
         self.path = settings.database_path
         self._backup_lock = threading.RLock()
         self._database_lock = threading.RLock()
-        self._snapshot_connection: ContextVar[sqlite3.Connection | None] = ContextVar(
-            "snapshot_connection", default=None
-        )
         self._backup_notifications: list[dict[str, str]] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.migrate()
 
     @contextmanager
     def connect(self, path: Path | None = None) -> Iterator[sqlite3.Connection]:
-        if path is None and (snapshot := self._snapshot_connection.get()) is not None:
-            yield snapshot
-            return
         with self._database_lock:
             connection = sqlite3.connect(path or self.path, timeout=5)
             connection.row_factory = sqlite3.Row
@@ -208,20 +201,31 @@ class RostamDatabase:
             finally:
                 connection.close()
 
-    @contextmanager
-    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
-        with self.connect() as connection:
-            connection.execute("PRAGMA query_only = ON")
-            connection.execute("BEGIN")
-            token = self._snapshot_connection.set(connection)
-            try:
-                yield connection
-            finally:
-                self._snapshot_connection.reset(token)
-
     def migrate(self) -> None:
+        def execute_script(connection: sqlite3.Connection, script: str) -> None:
+            # sqlite3.executescript commits implicitly, which splits migrations on failure.
+            if script.lstrip().startswith("BEGIN"):
+                connection.commit()
+            elif not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
+            statement = ""
+            for character in script:
+                statement += character
+                if character == ";" and sqlite3.complete_statement(statement):
+                    connection.execute(statement)
+                    statement = ""
+
         with self.connect() as connection:
-            connection.executescript(
+            if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone():
+                newest = connection.execute(
+                    "SELECT MAX(version) FROM schema_migrations"
+                ).fetchone()[0]
+                if newest is not None and newest > SCHEMA_VERSION:
+                    raise DomainError("Database schema is newer than this Rostam version.")
+            execute_script(
+                connection,
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version INTEGER PRIMARY KEY,
@@ -302,7 +306,7 @@ class RostamDatabase:
                     created_at TEXT NOT NULL,
                     category TEXT NOT NULL
                 );
-                """
+                """,
             )
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 1").fetchone()
@@ -336,7 +340,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 2").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     ALTER TABLE exercises ADD COLUMN base_name TEXT;
                     ALTER TABLE exercises ADD COLUMN equipment TEXT;
@@ -359,7 +364,7 @@ class RostamDatabase:
                             WHEN default_resistance_kind = 'bodyweight' THEN 1
                             ELSE 0
                         END;
-                    """
+                    """,
                 )
                 special_exercises = (
                     ("overhead press rb", "Overhead Press", "Overhead Press (Resistance Bands)"),
@@ -376,13 +381,18 @@ class RostamDatabase:
                     row = connection.execute(
                         """
                         SELECT id FROM exercises
-                        WHERE normalized_name = ? AND EXISTS(
+                        WHERE normalized_name = ? AND default_equipment = 'resistance_band' AND EXISTS(
                             SELECT 1 FROM exercise_sets WHERE exercise_id = exercises.id
                         )
                         """,
                         (old_normalized,),
                     ).fetchone()
-                    if row is None:
+                    if (
+                        row is None
+                        or connection.execute(
+                            "SELECT 1 FROM exercises WHERE normalized_name = ?", (name.casefold(),)
+                        ).fetchone()
+                    ):
                         continue
                     connection.execute(
                         """
@@ -419,7 +429,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 4").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE daily_notes (
                         entry_date TEXT PRIMARY KEY,
@@ -441,14 +452,15 @@ class RostamDatabase:
                     CREATE INDEX idx_daily_notes_date ON daily_notes(entry_date DESC);
                     CREATE INDEX idx_daily_photos_date_order
                         ON daily_photos(entry_date DESC, display_order ASC);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (4)")
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 5").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE profile_settings (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -466,14 +478,15 @@ class RostamDatabase:
                     );
                     CREATE INDEX idx_body_measurements_date
                         ON body_measurements(entry_date DESC);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (5)")
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 6").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE body_measurements_v6 (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -501,7 +514,7 @@ class RostamDatabase:
                     ALTER TABLE body_measurements_v6 RENAME TO body_measurements;
                     CREATE INDEX idx_body_measurements_date
                         ON body_measurements(entry_date DESC);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (6)")
             if (
@@ -516,7 +529,8 @@ class RostamDatabase:
             ):
                 connection.commit()
                 connection.execute("PRAGMA foreign_keys = OFF")
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE exercises_v8 (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -595,7 +609,7 @@ class RostamDatabase:
                     CREATE INDEX idx_sets_exercise_order
                         ON exercise_sets(exercise_id, occurred_at, created_at, id);
                     CREATE INDEX idx_sets_day ON exercise_sets(entry_date);
-                    """
+                    """,
                 )
                 connection.execute(
                     """
@@ -625,7 +639,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 10").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE IF NOT EXISTS muscle_groups (
                         slug TEXT PRIMARY KEY,
@@ -642,7 +657,7 @@ class RostamDatabase:
                         ON exercise_muscles(exercise_id) WHERE role = 'primary';
                     CREATE INDEX IF NOT EXISTS idx_exercise_muscles_lookup
                         ON exercise_muscles(muscle_slug, role, exercise_id);
-                    """
+                    """,
                 )
                 columns = {
                     row["name"] for row in connection.execute("PRAGMA table_info(exercises)")
@@ -698,7 +713,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 12").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE activities (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -718,7 +734,7 @@ class RostamDatabase:
                     );
                     CREATE INDEX idx_activity_entries_start ON activity_entries(started_at, id);
                     CREATE INDEX idx_activity_entries_activity ON activity_entries(activity_id, started_at);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (12)")
             if (
@@ -739,7 +755,8 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 14").fetchone()
                 is None
             ):
-                connection.executescript(
+                execute_script(
+                    connection,
                     """
                     CREATE TABLE rotations (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -760,7 +777,7 @@ class RostamDatabase:
                         skipped_until TEXT,
                         PRIMARY KEY (rotation_id, exercise_id)
                     );
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (14)")
             if (
@@ -795,7 +812,8 @@ class RostamDatabase:
                 )
                 auto_order = "auto_order" if "auto_order" in member_columns else "0"
                 skipped_until = "skipped_until" if "skipped_until" in member_columns else "NULL"
-                connection.executescript(
+                execute_script(
+                    connection,
                     f"""
                     DROP TABLE IF EXISTS rotation_members_new;
                     CREATE TABLE rotation_members_new (
@@ -818,7 +836,7 @@ class RostamDatabase:
                     ALTER TABLE rotation_members_new RENAME TO rotation_members;
                     CREATE INDEX idx_rotation_members_exercise
                         ON rotation_members(exercise_id, rotation_id);
-                    """
+                    """,
                 )
                 connection.execute("INSERT INTO schema_migrations(version) VALUES (15)")
             if (
@@ -835,7 +853,9 @@ class RostamDatabase:
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 17").fetchone()
                 is None
             ):
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     CREATE TABLE workouts (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -859,12 +879,15 @@ class RostamDatabase:
                     CREATE INDEX idx_workouts_started ON workouts(started_at);
                     INSERT INTO schema_migrations(version) VALUES (17);
                     COMMIT;
-                """)
+                """,
+                )
             if (
                 connection.execute("SELECT 1 FROM schema_migrations WHERE version = 18").fetchone()
                 is None
             ):
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     CREATE TABLE supplement_products (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -891,11 +914,14 @@ class RostamDatabase:
                     );
                     INSERT INTO schema_migrations(version) VALUES (18);
                     COMMIT;
-                """)
+                """,
+                )
             if not connection.execute(
                 "SELECT 1 FROM schema_migrations WHERE version = 19"
             ).fetchone():
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     CREATE TABLE workout_sync_generation (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -907,7 +933,8 @@ class RostamDatabase:
                         request TEXT NOT NULL,
                         response TEXT NOT NULL
                     );
-                """)
+                """,
+                )
                 connection.execute(
                     "INSERT INTO workout_sync_generation VALUES (1, ?)", (str(uuid.uuid4()),)
                 )
@@ -925,7 +952,9 @@ class RostamDatabase:
             if not connection.execute(
                 "SELECT 1 FROM schema_migrations WHERE version = 21"
             ).fetchone():
-                connection.executescript("""
+                execute_script(
+                    connection,
+                    """
                     BEGIN IMMEDIATE;
                     ALTER TABLE supplement_products ADD COLUMN photo_revision TEXT;
                     CREATE TABLE supplement_photos (
@@ -936,10 +965,12 @@ class RostamDatabase:
                     );
                     INSERT INTO schema_migrations(version) VALUES (21);
                     COMMIT;
-                """)
+                """,
+                )
             if not connection.execute(
                 "SELECT 1 FROM schema_migrations WHERE version = 22"
             ).fetchone():
+                connection.commit()
                 with connection:
                     connection.execute("BEGIN IMMEDIATE")
                     connection.execute("""
@@ -1672,10 +1703,28 @@ class RostamDatabase:
             ) as exc:
                 raise DomainError("Photos must be valid JPEG, PNG, HEIC, or WebP images.") from exc
 
+    def _prune_exercise_images(self, connection: sqlite3.Connection) -> None:
+        # Keep recent uploads available while an exercise editor is still open.
+        connection.execute(
+            "DELETE FROM exercise_images WHERE julianday(created_at) < julianday('now', '-1 day') "
+            "AND NOT EXISTS (SELECT 1 FROM exercises WHERE image_key = exercise_images.image_key)"
+        )
+
+    def _validate_exercise_image(self, connection: sqlite3.Connection, key: str | None) -> None:
+        if (
+            key
+            and key.startswith("custom:")
+            and not connection.execute(
+                "SELECT 1 FROM exercise_images WHERE image_key = ?", (key,)
+            ).fetchone()
+        ):
+            raise DomainError("Custom exercise picture not found.")
+
     def store_exercise_image(self, source: bytes) -> str:
         jpeg, _, _, _ = self._process_photo(source, max_edge=MAX_EXERCISE_IMAGE_EDGE)
         image_key = f"custom:{uuid.uuid4().hex}"
         with self.connect() as connection:
+            self._prune_exercise_images(connection)
             connection.execute(
                 "INSERT INTO exercise_images(image_key, jpeg, created_at) VALUES (?, ?, ?)",
                 (image_key, jpeg, self._utc_now()),
@@ -2247,6 +2296,7 @@ class RostamDatabase:
         now = self._utc_now()
         try:
             with self.connect() as connection:
+                self._validate_exercise_image(connection, payload.imageKey)
                 cursor = connection.execute(
                     """
                     INSERT INTO exercises(
@@ -2286,9 +2336,12 @@ class RostamDatabase:
             raise DomainError("An exercise with this name already exists.") from exc
 
     def update_exercise(self, exercise_id: int, payload) -> dict:
+        fields = getattr(payload, "model_fields_set", set(vars(payload)))
         try:
             with self.connect() as connection:
                 current = self._exercise_row(connection, exercise_id)
+                if "imageKey" in fields:
+                    self._validate_exercise_image(connection, payload.imageKey)
                 base_name, _ = normalize_name(payload.baseName)
                 current_generated_title = exercise_title(
                     current["base_name"], current["equipment"], current["custom_equipment"]
@@ -2313,18 +2366,20 @@ class RostamDatabase:
                         name,
                         normalized,
                         base_name,
-                        payload.imageKey,
+                        payload.imageKey if "imageKey" in fields else current["image_key"],
                         self._utc_now(),
                         exercise_id,
                     ),
                 )
-                if hasattr(payload, "primaryMuscle"):
+                if {"primaryMuscle", "secondaryMuscles"} & fields:
+                    primary, secondary = self._exercise_muscles(connection, exercise_id)
                     self._replace_exercise_muscles(
                         connection,
                         exercise_id,
-                        payload.primaryMuscle,
-                        payload.secondaryMuscles,
+                        payload.primaryMuscle if "primaryMuscle" in fields else primary,
+                        payload.secondaryMuscles if "secondaryMuscles" in fields else secondary,
                     )
+                self._prune_exercise_images(connection)
                 connection.commit()
                 return self._serialize_exercise(
                     self._exercise_row(connection, exercise_id), connection
@@ -2394,6 +2449,7 @@ class RostamDatabase:
                     "DELETE FROM day_exercises WHERE exercise_id = ?", (exercise_id,)
                 )
                 connection.execute("DELETE FROM exercises WHERE id = ?", (exercise_id,))
+                self._prune_exercise_images(connection)
                 connection.commit()
 
     def _set_rows(
@@ -3112,6 +3168,8 @@ class RostamDatabase:
 
     def start_activity_entry(self, activity_id: int, started_at: str) -> dict:
         start = self._activity_time(started_at)
+        if start > self.now_local().astimezone(UTC):
+            raise DomainError("Activity cannot start in the future.")
         now = self._utc_now()
         with self.connect() as connection:
             activity = connection.execute(
@@ -4209,6 +4267,12 @@ class RostamDatabase:
         directory = self.settings.backup_directory.resolve()
         if path.parent != directory or not path.is_file():
             raise DomainError("Backup not found.")
+        if not re.fullmatch(
+            r"(?:daily|weekly|on-demand|pre-restore|pre-import|pre-delete)-\d{8}T\d{6}[+-]\d{4}(?:-\d+)?\.sqlite3",
+            backup_id,
+        ):
+            raise DomainError("Invalid backup identifier.")
+        self._validate_restore_source(path)
         return path
 
     def delete_backup(self, backup_id: str) -> None:
@@ -4257,6 +4321,50 @@ class RostamDatabase:
             source.close()
 
     def _verify_live_database(self) -> None:
+        def constraints(db: sqlite3.Connection, name: str) -> tuple[set, set, set]:
+            unique = set()
+            for index in db.execute("SELECT * FROM pragma_index_list(?)", (name,)):
+                if index["unique"]:
+                    columns = tuple(
+                        row["name"]
+                        for row in db.execute(
+                            "SELECT * FROM pragma_index_info(?) ORDER BY seqno",
+                            (index["name"],),
+                        )
+                    )
+                    sql = (
+                        db.execute(
+                            "SELECT sql FROM sqlite_master WHERE name = ?",
+                            (index["name"],),
+                        ).fetchone()[0]
+                        or ""
+                    )
+                    predicate = re.split(r"\bWHERE\b", sql, flags=re.IGNORECASE)
+                    unique.add(
+                        (
+                            columns,
+                            predicate[-1].strip().casefold() if len(predicate) > 1 else "",
+                        )
+                    )
+            foreign = {
+                tuple(row[key] for key in ("table", "from", "to", "on_update", "on_delete"))
+                for row in db.execute("SELECT * FROM pragma_foreign_key_list(?)", (name,))
+            }
+            sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                (name,),
+            ).fetchone()
+            checks = set()
+            definition = sql[0] or "" if sql else ""
+            for match in re.finditer(r"\bCHECK\s*\(", definition, re.IGNORECASE):
+                depth = 1
+                for pos in range(match.end(), len(definition)):
+                    depth += (definition[pos] == "(") - (definition[pos] == ")")
+                    if depth == 0:
+                        checks.add(re.sub(r"\s+", "", definition[match.end() : pos]).casefold())
+                        break
+            return unique, foreign, checks
+
         with self.connect() as connection:
             # Derive required columns from current migrations rather than a second schema list.
             with tempfile.TemporaryDirectory(prefix="rostam-schema-") as directory:
@@ -4283,6 +4391,19 @@ class RostamDatabase:
                         if not required <= actual:
                             raise DomainError(
                                 f"Backup schema is missing required columns in {name}."
+                            )
+
+                        expected_unique, expected_foreign, expected_checks = constraints(
+                            expected, name
+                        )
+                        actual_unique, actual_foreign, actual_checks = constraints(connection, name)
+                        if (
+                            not expected_unique <= actual_unique
+                            or not expected_foreign <= actual_foreign
+                            or not expected_checks <= actual_checks
+                        ):
+                            raise DomainError(
+                                f"Backup schema is missing required constraints in {name}."
                             )
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise DomainError("Restored database integrity check failed.")
@@ -4376,13 +4497,26 @@ class RostamDatabase:
         notification = {"message": message, "createdAt": self.now_local().isoformat()}
         try:
             with self.connect() as connection:
-                connection.execute(
-                    "INSERT INTO system_notifications(message, created_at) VALUES (?, ?)",
-                    (notification["message"], notification["createdAt"]),
-                )
-                connection.commit()
+                last = connection.execute(
+                    "SELECT message FROM system_notifications ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if not last or last["message"] != message:
+                    connection.execute(
+                        "INSERT INTO system_notifications(message, created_at) VALUES (?, ?)",
+                        (notification["message"], notification["createdAt"]),
+                    )
+                    connection.execute(
+                        "DELETE FROM system_notifications WHERE id NOT IN "
+                        "(SELECT id FROM system_notifications ORDER BY id DESC LIMIT 20)"
+                    )
+                    connection.commit()
         except (sqlite3.Error, OSError):
-            self._backup_notifications.append(notification)
+            if (
+                not self._backup_notifications
+                or self._backup_notifications[-1]["message"] != message
+            ):
+                self._backup_notifications.append(notification)
+                self._backup_notifications = self._backup_notifications[-20:]
 
     def backup_notifications(self) -> list[dict[str, str]]:
         try:
@@ -4393,9 +4527,9 @@ class RostamDatabase:
                         "SELECT message, created_at FROM system_notifications ORDER BY id DESC LIMIT 20"
                     )
                 ]
-            return self._backup_notifications + saved
+            return (self._backup_notifications[::-1] + saved)[:20]
         except (sqlite3.Error, OSError):
-            return self._backup_notifications.copy()
+            return self._backup_notifications[::-1]
 
     def update_backup_settings(self, payload: dict) -> dict:
         required = set(self.backup_settings())

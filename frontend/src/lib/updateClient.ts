@@ -2,7 +2,7 @@ import { canRestart, clearRestartDrafts, getRestartSnapshot, setRestartPreparing
 
 type WorkerMessage = { type: string; transactionId?: string; buildId?: string; clientId?: string; discardConfirmed?: boolean; reason?: string };
 const buildId = document.querySelector<HTMLMetaElement>('meta[name="rostam-build"]')?.content ?? "unknown";
-const clientId = crypto.randomUUID();
+let clientId = "";
 let waiting: ServiceWorker | null = null;
 let transactionId: string | null = null;
 let discardAfterCommit = false;
@@ -74,7 +74,8 @@ export function restartToUpdate(): void {
 }
 
 export function startUpdateClient(): void {
-  if (!("serviceWorker" in navigator)) return;
+  if (!("serviceWorker" in navigator) || !crypto.randomUUID) return;
+  clientId = crypto.randomUUID();
   navigator.serviceWorker.addEventListener("message", receive);
   updateChannel?.addEventListener("message", () => {
     void navigator.serviceWorker.getRegistration().then((registration) => {

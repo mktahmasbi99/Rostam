@@ -27,6 +27,7 @@ interface Props {
 export function SetForm({ exercise, day, existing, onSaved, onCancel, onDelete, workout, saveWorkoutSet, offline, readOnly = false, prefillVersion }: Props) {
   const form = useRef<HTMLFormElement>(null);
   const writing = useRef(false);
+  const prefillRequest = useRef(0);
   const initialLocal = workout ? workoutLocalTime(existing?.occurredAt ?? (workout.endedAt ? workout.startedAt : new Date().toISOString()), workout.timezone) : "";
   const [setDate, setSetDate] = useState(initialLocal.slice(0, 10) || day);
   const [dateEdited, setDateEdited] = useState(false);
@@ -92,10 +93,12 @@ export function SetForm({ exercise, day, existing, onSaved, onCancel, onDelete, 
 
   async function refreshPrefill(atTime: string) {
     if (existing || !atTime || offline || readOnly) return;
+    const request = ++prefillRequest.current;
     try {
-      applyPrefill(await api.prefill(exercise.id, setDate, atTime));
+      const prefill = await api.prefill(exercise.id, setDate, atTime);
+      if (request === prefillRequest.current) { applyPrefill(prefill); setReadError(""); }
     } catch (caught) {
-      setReadError(caught instanceof Error ? caught.message : "Could not refresh the previous set.");
+      if (request === prefillRequest.current) setReadError(caught instanceof Error ? caught.message : "Could not refresh the previous set.");
     }
   }
 
@@ -103,6 +106,8 @@ export function SetForm({ exercise, day, existing, onSaved, onCancel, onDelete, 
     if (existing) return;
     if (offline || readOnly) { setLoading(false); setPrefillLoaded(true); setReadError(""); return; }
     let active = true;
+    const requests = prefillRequest;
+    const request = ++requests.current;
     setLoading(true);
     setReadError("");
     Promise.all([api.config(), api.prefill(exercise.id, setDate, workout?.endedAt ? time : undefined)])
@@ -115,11 +120,11 @@ export function SetForm({ exercise, day, existing, onSaved, onCancel, onDelete, 
           timeZone: config.timezone,
         }).format(new Date());
         if (!timeEditedRef.current && !workout) setTime(now);
-        applyPrefill(prefill);
+        if (request === prefillRequest.current) applyPrefill(prefill);
       })
       .catch((caught) => active && setReadError(caught instanceof Error ? caught.message : "Could not load previous set."))
       .finally(() => { if (active) { setLoading(false); setPrefillLoaded(true); } });
-    return () => { active = false; };
+    return () => { active = false; ++requests.current; };
   }, [day, exercise.id, existing, prefillRetry, offline, readOnly, prefillVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function save() {

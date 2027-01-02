@@ -9,10 +9,12 @@ from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 from .config import load_settings
@@ -108,6 +110,60 @@ def load_hashed_assets(directory: Path) -> frozenset[str]:
     return frozenset(
         f"/{name}" for name in files if re.search(r"-[a-zA-Z0-9_-]{8,}\.", Path(name).name)
     )
+
+
+class UploadBodyLimit:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        if not headers.get(b"content-type", b"").lower().startswith(b"multipart/form-data"):
+            return await self.app(scope, receive, send)
+        limit = 110 * 1024 * 1024
+        try:
+            length = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            length = limit + 1
+        if length > limit:
+            return await JSONResponse({"detail": "Upload is too large."}, status_code=413)(
+                scope, receive, send
+            )
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise HTTPException(413, "Upload is too large.")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(UploadBodyLimit)
+
+
+@app.middleware("http")
+async def protect_browser_writes(request: Request, call_next):
+    if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            return JSONResponse({"detail": "Cross-site writes are forbidden."}, status_code=403)
+        if origin:
+            try:
+                parsed = urlsplit(origin)
+            except ValueError:
+                return JSONResponse({"detail": "Invalid origin."}, status_code=403)
+            # A trusted proxy may terminate HTTPS before forwarding to the app.
+            if parsed.scheme not in {"http", "https"} or parsed.netloc != request.url.netloc:
+                return JSONResponse(
+                    {"detail": "Cross-origin writes are forbidden."}, status_code=403
+                )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -722,8 +778,8 @@ async def restore_uploaded_backup(
             temporary.flush()
             if size == 0:
                 raise DomainError("Choose a SQLite backup file to restore.")
-            return database.restore_path(
-                path, confirmation, source=file.filename or "uploaded backup"
+            return await asyncio.to_thread(
+                database.restore_path, path, confirmation, source=file.filename or "uploaded backup"
             )
     finally:
         await file.close()
@@ -763,8 +819,8 @@ async def import_legacy_database(
             temporary.flush()
             if size == 0:
                 raise DomainError("Choose a legacy SQLite file to import.")
-            return database.import_path(
-                path, confirmation, source=file.filename or "legacy database"
+            return await asyncio.to_thread(
+                database.import_path, path, confirmation, source=file.filename or "legacy database"
             )
     finally:
         await file.close()
