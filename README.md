@@ -22,7 +22,7 @@ Rostam is named after the legendary hero of Ferdowsi’s *Shahnameh* (*Book of K
 - Creates WAL-safe SQLite snapshots in `/data/backups`: daily (7 retained), weekly (8 retained), safety snapshots (8 shared across restore/import/delete), and on-demand backups that persist until manually deleted.
 - Installs as a connected-only PWA from the Settings page, with browser-specific guidance when a native install prompt is unavailable.
 
-Reusable workout routines and rest timers are deferred; supersets are excluded. There are no goals, reminders, streaks, or perceived-effort fields. See [the 2.0.0 release notes](docs/RELEASE_2.0.0.md) for workout behavior and compatibility.
+Reusable workout routines and rest timers are deferred; supersets are excluded. There are no goals, streaks, or perceived-effort fields. See [the 3.0.0 release notes](docs/RELEASE_3.0.0.md) for changes and compatibility.
 
 ## Daily exercise rotations
 
